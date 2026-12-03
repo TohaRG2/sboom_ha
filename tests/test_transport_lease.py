@@ -206,3 +206,69 @@ async def test_handoff_waits_for_inflight_poll_and_skips_new_polls(coord):
         await active_poll
         await borrower
     assert entered.is_set()
+
+
+async def test_shared_channel_preserves_native_poll_and_socket(coord):
+    from types import SimpleNamespace
+
+    channel = SimpleNamespace(close=AsyncMock())
+    coord.client.open_raw_channel = lambda: channel
+    connections = coord.client.connect.await_count
+    async with coord.async_cast_channel() as active:
+        assert active is channel
+        assert not coord._transport_paused
+        coord.client.get_state.reset_mock()
+        await coord._async_update_data()
+        coord.client.get_state.assert_awaited_once()
+        assert not coord.client.disconnected.is_set()
+    channel.close.assert_awaited_once()
+    assert coord.client.connect.await_count == connections
+
+
+async def test_legacy_lease_waits_until_shared_channel_is_closed(coord):
+    from types import SimpleNamespace
+
+    channel = SimpleNamespace(close=AsyncMock())
+    coord.client.open_raw_channel = lambda: channel
+    entered = asyncio.Event()
+
+    async def borrow():
+        async with coord.async_transport_lease():
+            entered.set()
+
+    async with coord.async_cast_channel():
+        borrower = asyncio.create_task(borrow())
+        await asyncio.sleep(0)
+        assert not entered.is_set()
+    await borrower
+    assert entered.is_set()
+
+
+async def test_cancelled_shared_owner_closes_logical_channel_only(coord):
+    from types import SimpleNamespace
+
+    entered = asyncio.Event()
+    channel = SimpleNamespace(close=AsyncMock())
+    coord.client.open_raw_channel = lambda: channel
+    supervisor = coord._supervisor_task
+
+    async def borrow():
+        async with coord.async_cast_channel():
+            entered.set()
+            await asyncio.Event().wait()
+
+    borrower = asyncio.create_task(borrow())
+    await entered.wait()
+    borrower.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await borrower
+    channel.close.assert_awaited_once()
+    assert supervisor is coord._supervisor_task
+    assert not coord.client.disconnected.is_set()
+
+
+async def test_stopped_coordinator_refuses_shared_channel(coord):
+    await coord.async_stop()
+    with pytest.raises(RuntimeError):
+        async with coord.async_cast_channel():
+            pytest.fail('must not borrow a stopped coordinator')
