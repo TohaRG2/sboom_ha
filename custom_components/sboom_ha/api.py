@@ -50,6 +50,7 @@ from .const import (
     OP_GET_META_DATA,
     OP_GET_PAIRED_BT,
     OP_GET_PLAYING_QUEUE,
+    OP_GET_SCANNED_BT,
     OP_GET_STATE,
     OP_KEEP_ALIVE,
     OP_MEDIA_COMMAND,
@@ -297,6 +298,13 @@ class SberSpeakerClient:
         resp = await self._request_response(_field(OP_GET_PAIRED_BT, 2, _field(1, 2, b"")))
         return _parse_paired_bt(resp)
 
+    async def get_scanned_bt_devices(self) -> list[BluetoothDevice]:
+        """op=21 — поиск устройств с отдельным таймаутом для сканирования."""
+        resp = await self._request_response(
+            _field(OP_GET_SCANNED_BT, 2, _field(1, 2, b"")), timeout=15
+        )
+        return self.parse_scanned_bt(resp)
+
     async def bt_device_command(self, mac: str, cmd: int) -> None:
         """op=20 — команда BT-устройству по MAC.
 
@@ -435,18 +443,19 @@ class SberSpeakerClient:
         Публичная точка для нестандартных конвертов (ServerAction/deeplink,
         см. `_deeplink.py`): инкапсулирует `_ws`/`_pending`/`_lock`, чтобы
         внешние модули не зависели от приватных внутренностей клиента
-        (аудит #16). Envelope обязан несёт `msg_id` в поле корреляции —
-        listener матчит ответ по нему.
+        (аудит #16). Listener сопоставляет ответ по `msg_id` в конверте.
+        Один таймаут ограничивает очередь отправки, запись в WebSocket и ответ.
         """
         ws = self._ws
         if not ws:
             raise RuntimeError("not connected")
         fut: asyncio.Future = asyncio.get_running_loop().create_future()
-        self._pending[msg_id] = fut
         try:
-            async with self._lock:
-                await ws.send(envelope)
-            return await asyncio.wait_for(fut, timeout=timeout)
+            async with asyncio.timeout(timeout):
+                async with self._lock:
+                    self._pending[msg_id] = fut
+                    await ws.send(envelope)
+                return await fut
         finally:
             self._pending.pop(msg_id, None)
 

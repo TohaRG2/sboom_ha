@@ -9,14 +9,23 @@ from __future__ import annotations
 import logging
 
 import voluptuous as vol
+from homeassistant.auth.permissions.const import POLICY_CONTROL
 from homeassistant.core import HomeAssistant, ServiceCall
-from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
+from homeassistant.exceptions import (
+    HomeAssistantError,
+    ServiceValidationError,
+    Unauthorized,
+    UnknownUser,
+)
 from homeassistant.helpers import device_registry as dr
+from homeassistant.helpers import entity_registry as er
+from websockets.exceptions import ConnectionClosed
 
-from ._deeplink import play_deeplink
+from ._deeplink import play_deeplink, send_server_action
 from ._ha_helpers import get_zvuk_client, iter_coordinators
-from .const import BT_CMD_CONNECT, BT_CMD_DISCONNECT, BT_CMD_REMOVE, DOMAIN
+from .const import BT_CMD_CONNECT, BT_CMD_DISCONNECT, BT_CMD_REMOVE, DOMAIN, OPT_ENABLE_TV_CONTROLS
 from .coordinator import SboomCoordinator
+from .play_history import async_record_play
 from .zvuk_client import ZvukClient
 
 _LOGGER = logging.getLogger(__name__)
@@ -25,11 +34,19 @@ SERVICE_REFRESH_METADATA = "refresh_metadata"
 SERVICE_REAUTH = "reauth"
 SERVICE_BT_DEVICE = "bluetooth_device"
 SERVICE_PLAY_MUSIC = "play_music"
+SERVICE_TV_ACTION = "tv_action"
 
 _BT_CMD_MAP = {
     "connect": BT_CMD_CONNECT,
     "disconnect": BT_CMD_DISCONNECT,
     "remove": BT_CMD_REMOVE,
+}
+TV_ACTION_LINKS = {
+    "show_inputs": "livetv://hdmi",
+    "next_input": "action://sberdevices.intent.action.TV_INPUT",
+    "channel_up": "action://sberdevices.intent.action.CHANNEL_NEXT",
+    "channel_down": "action://sberdevices.intent.action.CHANNEL_PREVIEW",
+    "settings": "sberdevices_app_v2://settings",
 }
 
 # device_id добавляет HA-таргетинг (`target:` в services.yaml) — сервис может
@@ -59,6 +76,12 @@ SCHEMA_PLAY_MUSIC = vol.Schema(
         ),
     }
 )
+SCHEMA_TV_ACTION = vol.Schema(
+    {
+        vol.Required("device_id"): str,
+        vol.Required("command"): vol.In(sorted(TV_ACTION_LINKS)),
+    }
+)
 
 
 def _loaded_coordinators(hass: HomeAssistant) -> dict[str, SboomCoordinator]:
@@ -66,7 +89,9 @@ def _loaded_coordinators(hass: HomeAssistant) -> dict[str, SboomCoordinator]:
     return {entry.entry_id: coord for entry, coord in iter_coordinators(hass)}
 
 
-def _coords_from_call(hass: HomeAssistant, call: ServiceCall) -> list[SboomCoordinator]:
+def _coords_from_call(
+    hass: HomeAssistant, call: ServiceCall, *, no_match_key: str = "no_loaded_speakers"
+) -> list[SboomCoordinator]:
     """Извлечь все SboomCoordinator'ы, на которые таргетится service-call.
 
     Поддерживает device_id-таргетинг. Если таргет не указан — все загруженные.
@@ -95,7 +120,7 @@ def _coords_from_call(hass: HomeAssistant, call: ServiceCall) -> list[SboomCoord
     if not selected:
         raise ServiceValidationError(
             translation_domain=DOMAIN,
-            translation_key="no_loaded_speakers",
+            translation_key=no_match_key,
         )
     return selected
 
@@ -159,6 +184,7 @@ async def _resolve_deeplink(hass: HomeAssistant, data: dict) -> str:
 
 async def _handle_play_music(hass: HomeAssistant, call: ServiceCall) -> None:
     deeplink = await _resolve_deeplink(hass, call.data)
+    recorded = False
     for coord in _coords_from_call(hass, call):
         try:
             accepted = await play_deeplink(coord.client, deeplink)
@@ -170,6 +196,61 @@ async def _handle_play_music(hass: HomeAssistant, call: ServiceCall) -> None:
             raise ServiceValidationError(
                 f"колонка отклонила deeplink: {deeplink}"
             )
+        if not recorded:
+            context = getattr(call, "context", None)
+            await async_record_play(hass, getattr(context, "user_id", None), deeplink)
+            recorded = True
+
+
+async def _handle_tv_action(hass: HomeAssistant, call: ServiceCall) -> None:
+    """Отправить действие одному сопряжённому телевизору."""
+    if not call.data.get("device_id", "").strip():
+        raise ServiceValidationError(translation_domain=DOMAIN, translation_key="tv_device_required")
+    user_id = call.context.user_id
+    user = await hass.auth.async_get_user(user_id) if user_id else None
+    if user_id and user is None:
+        raise UnknownUser(context=call.context)
+
+    coords = _coords_from_call(hass, call, no_match_key="tv_device_required")
+    if len(coords) != 1:
+        raise ServiceValidationError(translation_domain=DOMAIN, translation_key="tv_device_required")
+
+    coord = coords[0]
+    if user is not None:
+        entries = er.async_entries_for_device(
+            er.async_get(hass), call.data["device_id"], include_disabled_entities=True,
+        )
+        if not any(
+            entity.config_entry_id == coord.entry.entry_id
+            and entity.platform == DOMAIN
+            and entity.domain == "media_player"
+            and user.permissions.check_entity(entity.entity_id, POLICY_CONTROL)
+            for entity in entries
+        ):
+            raise Unauthorized(context=call.context, permission=POLICY_CONTROL)
+    if not coord.entry.options.get(OPT_ENABLE_TV_CONTROLS, False):
+        raise ServiceValidationError(
+            translation_domain=DOMAIN, translation_key="tv_controls_disabled"
+        )
+    client = coord.client
+    if not client.pin_access_token:
+        raise ServiceValidationError(translation_domain=DOMAIN, translation_key="tv_not_paired")
+
+    deeplink = TV_ACTION_LINKS[call.data["command"]]
+    try:
+        result = await send_server_action(client, "DEEPLINK", {"deeplink": deeplink})
+    except TimeoutError as exc:
+        raise HomeAssistantError(
+            translation_domain=DOMAIN, translation_key="tv_action_timeout"
+        ) from exc
+    except (OSError, RuntimeError, ConnectionClosed) as exc:
+        raise HomeAssistantError(
+            translation_domain=DOMAIN, translation_key="tv_connection_unavailable"
+        ) from exc
+
+    description = result.get(1) if isinstance(result, dict) else result
+    if not isinstance(description, str) or description.strip() != "OK":
+        raise HomeAssistantError(translation_domain=DOMAIN, translation_key="tv_action_unconfirmed")
 
 
 def async_register_services(hass: HomeAssistant) -> None:
@@ -189,6 +270,9 @@ def async_register_services(hass: HomeAssistant) -> None:
     async def _play_music_handler(call: ServiceCall) -> None:
         await _handle_play_music(hass, call)
 
+    async def _tv_action_handler(call: ServiceCall) -> None:
+        await _handle_tv_action(hass, call)
+
     hass.services.async_register(
         DOMAIN, SERVICE_REFRESH_METADATA, _refresh_handler, schema=SCHEMA_REFRESH_METADATA
     )
@@ -200,4 +284,7 @@ def async_register_services(hass: HomeAssistant) -> None:
     )
     hass.services.async_register(
         DOMAIN, SERVICE_PLAY_MUSIC, _play_music_handler, schema=SCHEMA_PLAY_MUSIC
+    )
+    hass.services.async_register(
+        DOMAIN, SERVICE_TV_ACTION, _tv_action_handler, schema=SCHEMA_TV_ACTION
     )

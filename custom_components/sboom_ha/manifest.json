@@ -1,6 +1,10 @@
 {
   "domain": "sboom_ha",
   "name": "SBoom (LAN)",
+  "categories": [
+    "media_entertainment.speakers_audio",
+    "media_entertainment.tv_streaming"
+  ],
   "codeowners": [
     "@TohaRG2",
     "@dzerik"
@@ -19,10 +23,9 @@
   "quality_scale": "bronze",
   "requirements": [
     "websockets>=13.0",
-    "Pillow>=10.0",
     "httpx>=0.27"
   ],
-  "version": "0.37.5",
+  "version": "0.40.0",
   "zeroconf": [
     {
       "type": "_staros._tcp.local."

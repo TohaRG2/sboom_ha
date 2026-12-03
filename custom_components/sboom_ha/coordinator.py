@@ -5,8 +5,11 @@ import asyncio
 import json
 import logging
 import random
+import re
 import time
-from collections.abc import Callable
+from collections import deque
+from collections.abc import AsyncIterator, Callable
+from contextlib import asynccontextmanager
 from dataclasses import replace
 from datetime import timedelta
 from typing import Any
@@ -21,6 +24,9 @@ from homeassistant.helpers.update_coordinator import DataUpdateCoordinator
 from ._parsers import track_from_state
 from .api import BluetoothDevice, SberSpeakerClient, SpeakerState, TrackInfo
 from .const import (
+    BT_CMD_CONNECT,
+    BT_CMD_DISCONNECT,
+    BT_CMD_REMOVE,
     CONF_CLIENT_ID,
     CONF_CLIENT_NAME,
     CONF_HOST,
@@ -54,6 +60,7 @@ from .helpers import sber_device_id
 from .hw_monitor import HwMonitor
 from .lyrics_client import Lyrics
 from .lyrics_manager import LyricsManager
+from .play_history import async_get_play_history, listening_item
 
 # Event types для HA event bus.
 EVENT_TRACK_CHANGED = "sboom_track_changed"
@@ -91,6 +98,21 @@ COMMAND_SPECS: dict[str, tuple[str, str | None]] = {
 # Volume/mute НЕ приходят push'ем — после команды нужен debounced refresh
 # для подтверждения. Остальное колонка подтверждает push-событием.
 _REFRESH_ACTIONS = frozenset({"volume", "mute", "unmute"})
+
+
+async def _join_cleanup(task: asyncio.Task[None]) -> None:
+    """Дождаться освобождения ресурсов даже при повторной отмене ожидающего."""
+    cancelled = None
+    try:
+        while not task.done():
+            try:
+                await asyncio.shield(task)
+            except asyncio.CancelledError as exc:
+                cancelled = exc
+        task.result()
+    finally:
+        if cancelled is not None:
+            raise cancelled
 
 
 def _coerce_value(kind: str, value: Any) -> Any:
@@ -155,9 +177,19 @@ class SboomCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self.state: SpeakerState | None = None
         self.track: TrackInfo | None = None
         self.paired_bt: list[BluetoothDevice] = []  # спаренные BT-устройства (op=19)
+        self.scanned_bt: list[BluetoothDevice] = []
+        self._bluetooth_lock = asyncio.Lock()
+        self._last_listened_key: tuple[str, str] | None = None
+        self._listening_pending: deque[dict] = deque(maxlen=100)
+        self._listening_active_key: tuple[str, str] | None = None
+        self._listening_task: asyncio.Task | None = None
         self.connected: bool = False  # доступность колонки (для entity.available)
         self._unreachable_since: float | None = None  # monotonic timestamp
         self._supervisor_task: asyncio.Task | None = None
+        self._transport_lease_lock = asyncio.Lock()
+        self._poll_lock = asyncio.Lock()
+        self._transport_close_task: asyncio.Task[None] | None = None
+        self._stop_task: asyncio.Task[None] | None = None
         self._stopping = False
         # Подписчики на остановку координатора (unload/reload entry) —
         # напр. push-подписка панели, которой нужно терминальное событие,
@@ -221,6 +253,7 @@ class SboomCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         реконнекты при обрывах ведёт фоновый supervisor.
         """
         self._stopping = False
+        self._stop_task = None
         await self.lyrics.async_load()
         try:
             await self._connect_and_sync()
@@ -236,9 +269,49 @@ class SboomCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         # параллельны. Сбой любого — просто «нет capability».
         await self._probe_hw_capabilities()
 
+        self._start_supervisor()
+
+    @property
+    def _transport_paused(self) -> bool:
+        return self._stopping or self._transport_lease_lock.locked()
+
+    def _start_supervisor(self) -> None:
+        self._transport_close_task = None
         self._supervisor_task = self.hass.async_create_background_task(
             self._supervisor(), name=f"{DOMAIN}-supervisor"
         )
+
+    async def _close_transport(self) -> None:
+        """Дождаться супервизора и текущего опроса перед передачей сокета."""
+        if self._supervisor_task is not None:
+            self._supervisor_task.cancel()
+            await asyncio.gather(self._supervisor_task, return_exceptions=True)
+            self._supervisor_task = None
+        async with self._poll_lock:
+            # Супервизор мог быть отменён до первого шага или во время backoff.
+            await self.client.close()
+
+    def _start_transport_close(self) -> asyncio.Task[None]:
+        # Выгрузка и арендатор могут ждать одного закрытия.
+        if self._transport_close_task is None:
+            self._transport_close_task = asyncio.create_task(self._close_transport())
+        return self._transport_close_task
+
+    @asynccontextmanager
+    async def async_transport_lease(self) -> AsyncIterator[None]:
+        """Освободить локальный сокет до выхода заёмщика из контекста."""
+        await self._transport_lease_lock.acquire()
+        try:
+            if self._stopping:
+                raise RuntimeError("coordinator is stopping")
+            await _join_cleanup(self._start_transport_close())
+            if self._stopping:
+                raise RuntimeError("coordinator is stopping")
+            yield
+        finally:
+            self._transport_lease_lock.release()
+            if not self._stopping:
+                self._start_supervisor()
 
     async def _probe_hw_capabilities(self) -> None:
         """Один раз при старте: определить аппаратные capability модели."""
@@ -328,6 +401,11 @@ class SboomCoordinator(DataUpdateCoordinator[dict[str, Any]]):
 
     async def async_stop(self) -> None:
         self._stopping = True
+        if self._stop_task is None:
+            self._stop_task = asyncio.create_task(self._finish_stop())
+        await _join_cleanup(self._stop_task)
+
+    async def _finish_stop(self) -> None:
         for listener in list(self._stop_listeners):
             try:
                 listener()
@@ -335,19 +413,30 @@ class SboomCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 _LOGGER.exception("stop-listener координатора упал")
         self._stop_listeners.clear()
         self._set_connected(False)
-        if self._supervisor_task:
-            self._supervisor_task.cancel()
-            self._supervisor_task = None
-        await self.client.close()
-        # Флашим отложенный (debounced) save лирики сейчас: после unload
-        # запланированный async_delay_save писал бы в Store мёртвого entry.
-        await self.lyrics.async_flush()
+        transport_close = self._start_transport_close()
+        try:
+            task = self._listening_task
+            if task is not None:
+                try:
+                    await asyncio.wait_for(asyncio.shield(task), timeout=5)
+                except TimeoutError:
+                    task.cancel()
+                    await asyncio.gather(task, return_exceptions=True)
+                self._listening_pending.clear()
+            # Флашим отложенный (debounced) save лирики сейчас: после unload
+            # запланированный async_delay_save писал бы в Store мёртвого entry.
+            await self.lyrics.async_flush()
+        finally:
+            # После unload HA может тут же открыть сокет нового координатора.
+            # Даже после закрытия нашего клиента внешний заёмщик ещё работает.
+            async with self._transport_lease_lock:
+                await transport_close
 
     # ─────────────────────── connection supervisor ───────────────────────
 
     async def _supervisor(self) -> None:
         attempt = 0
-        while not self._stopping:
+        while not self._transport_paused:
             session_started: float | None = None
             try:
                 # Первый заход: connect уже выполнен синхронно в async_start,
@@ -361,7 +450,7 @@ class SboomCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 # keep-alive шлём дополнительно как application-level страховку
                 # (эффект не изолирован — см. OP_KEEP_ALIVE в const.py).
                 # Track-changes приходят push-events через _handle_event.
-                while not self._stopping:
+                while not self._transport_paused:
                     # Ждём либо истечения keepalive-интервала, либо сигнала
                     # обрыва от listen-loop — что наступит раньше. Так разрыв
                     # ловится мгновенно, а не через ~keepalive_interval секунд.
@@ -386,7 +475,7 @@ class SboomCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             finally:
                 await self.client.close()
 
-            if self._stopping:
+            if self._transport_paused:
                 break
 
             # Backoff-серия сбрасывается только если сессия прожила достаточно
@@ -444,6 +533,8 @@ class SboomCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             if value is None:
                 raise ValueError(f"{action} requires value")
             value = _coerce_value(value_kind, value)
+        if self._transport_paused:
+            raise RuntimeError("speaker unavailable")
         method = getattr(self.client, method_name)
         if value_kind is None:
             await method()
@@ -452,6 +543,54 @@ class SboomCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self._apply_optimistic_for(action, value)
         if action in _REFRESH_ACTIONS:
             await self.async_request_refresh()
+
+    async def async_bluetooth(self, action: str, mac: str | None = None) -> dict:
+        """Выполнить BT-команду и вернуть подтверждённый снимок колонки.
+
+        op22 лишь включает обнаружение: подтверждение сопряжения и состояние
+        питания из него не выводятся. Ошибки транспорта передаются вызывающему.
+        """
+        commands = {
+            "connect": BT_CMD_CONNECT,
+            "disconnect": BT_CMD_DISCONNECT,
+            "remove": BT_CMD_REMOVE,
+        }
+        if not isinstance(action, str) or action not in {
+            "status", "scan", "pair", *commands
+        }:
+            raise ValueError(f"unknown Bluetooth action: {action}")
+        if mac is not None or action in commands:
+            if not isinstance(mac, str) or re.fullmatch(
+                r"(?:[0-9a-fA-F]{2}:){5}[0-9a-fA-F]{2}", mac
+            ) is None:
+                raise ValueError("Bluetooth action requires a valid MAC address")
+            mac = mac.upper()
+
+        async with self._bluetooth_lock:
+            # Доступность может измениться, пока запрос ожидает блокировку.
+            if not self.connected or self._transport_paused:
+                raise RuntimeError("speaker unavailable")
+            scanned = self.scanned_bt
+            if action == "scan":
+                scanned = await self.client.get_scanned_bt_devices()
+            elif action == "pair":
+                await self.client.bt_make_discoverable()
+            elif action in commands:
+                await self.client.bt_device_command(mac, commands[action])
+            paired = await self.client.get_paired_bt_devices()
+            self.paired_bt = paired
+            self.scanned_bt = scanned
+            self.async_update_listeners()
+            return {
+                "paired": [
+                    {"mac": device.mac, "name": device.name, "connected": device.connected}
+                    for device in paired
+                ],
+                "scanned": [
+                    {"mac": device.mac, "name": device.name, "rssi": device.rssi}
+                    for device in scanned
+                ],
+            }
 
     def _apply_optimistic_for(self, action: str, value: Any) -> None:
         """Optimistic-патч состояния после успешной команды.
@@ -557,7 +696,7 @@ class SboomCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             track.received_ts = time.time()
         return track
 
-    def _maybe_update_track_from_state(self) -> None:
+    def _maybe_update_track_from_state(self) -> TrackInfo | None:
         """Пересобрать now-playing из свежего GET_STATE (push-путь).
 
         Смена песни по Bluetooth/радио приходит push'ем GET_STATE (metadata-push
@@ -572,6 +711,8 @@ class SboomCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         if self.track is None or not self.track.track_id or derived.playing:
             self.track = self._stamp_track(derived)
             self._maybe_fetch_lyrics()
+            return self.track
+        return None
 
     def _track_from_current_state(self) -> TrackInfo | None:
         """Now-playing из последнего GET_STATE (радио/Bluetooth — без trackId)."""
@@ -634,10 +775,19 @@ class SboomCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                         )
                     else:
                         _LOGGER.debug("get_metadata и GET_STATE без now-playing")
+                # Capture now, before paired/hardware awaits can let a newer
+                # push arrive. Enqueueing at the end would reorder old/new songs.
+                self._queue_listening(self.track)
         except Exception as exc:
             _LOGGER.debug("get_metadata failed: %s", exc)
         try:
-            self.paired_bt = await self.client.get_paired_bt_devices()
+            # BT-команда сама перечитает paired. Пока она выполняется,
+            # пропускаем op19, чтобы scan не задерживал volume/listeners.
+            # Свободный lock берётся без await-переключения между проверкой
+            # и захватом: старый poll не перезапишет результат новой команды.
+            if not self._bluetooth_lock.locked():
+                async with self._bluetooth_lock:
+                    self.paired_bt = await self.client.get_paired_bt_devices()
         except Exception as exc:
             _LOGGER.debug("get_paired_bt_devices failed: %s", exc)
 
@@ -680,6 +830,7 @@ class SboomCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         prev_state = self.state
         changed = False
         metadata_updated = False
+        observed_track = None
         if OP_GET_META_DATA in req_data:    # MetaData update
             try:
                 new_track = self._stamp_track(self.client.parse_track(raw))
@@ -688,6 +839,7 @@ class SboomCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     self._maybe_fetch_lyrics()
                     changed = True
                     metadata_updated = True
+                    observed_track = new_track
             except Exception:  # pragma: no cover
                 _LOGGER.exception("metadata push parse failed")
         if OP_GET_STATE in req_data:    # State update
@@ -707,11 +859,12 @@ class SboomCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     self.state = self._merge_state(new_state)
                     changed = True
                     if not metadata_updated:
-                        self._maybe_update_track_from_state()
+                        observed_track = self._maybe_update_track_from_state()
             except Exception:
                 _LOGGER.exception("state push parse failed")
         if changed:
             self._bump_mutations()
+            self._queue_listening(observed_track)
             self._fire_change_events(prev_track, prev_state)
             # Прямое обновление + update_listeners вместо async_set_updated_data:
             # последний отменяет pending request_refresh (подтверждение команд)
@@ -719,6 +872,59 @@ class SboomCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             # активном воспроизведении громкость старела бы неограниченно.
             self.data = {"state": self.state, "track": self.track}
             self.async_update_listeners()
+
+    def _queue_listening(self, track: TrackInfo | None) -> None:
+        """Capture confirmed metadata without blocking the sole WS receiver."""
+        item = listening_item(track)
+        if item is None or self._stopping:
+            return
+        key = (item["kind"], item["id"])
+        previous = (
+            (self._listening_pending[-1]["kind"], self._listening_pending[-1]["id"])
+            if self._listening_pending else self._listening_active_key or self._last_listened_key
+        )
+        if key == previous:
+            return
+        self._listening_pending.append(item)
+        if self._listening_task is None or self._listening_task.done():
+            self._listening_task = self.hass.async_create_background_task(
+                self._async_write_listening(), name=f"sboom-history-{self.entry.entry_id}"
+            )
+
+    async def async_flush_listening(self) -> None:
+        """History readers may wait for storage; the transport never does."""
+        task = self._listening_task
+        if task is not None:
+            await asyncio.shield(task)
+
+    async def _async_write_listening(self) -> None:
+        """Persist the bounded queue in arrival order using one managed task."""
+        try:
+            while self._listening_pending:
+                item = self._listening_pending.popleft()
+                key = (item["kind"], item["id"])
+                self._listening_active_key = key
+                await self._async_save_listened_item(item, key)
+                self._listening_active_key = None
+        finally:
+            self._listening_active_key = None
+            self._listening_task = None
+
+    async def _async_save_listened_item(self, item: dict, key: tuple[str, str]) -> None:
+        try:
+            if key == self._last_listened_key:
+                return
+            history = await async_get_play_history(self.hass)
+            scope = f"speaker:{self.entry.entry_id}"
+            if self._last_listened_key is None:
+                rows = await history.async_list(scope)
+                if rows and (rows[0]["kind"], rows[0]["id"]) == key:
+                    self._last_listened_key = key
+                    return
+            await history.async_record(scope, item)
+            self._last_listened_key = key
+        except Exception:
+            _LOGGER.warning("Unable to persist listening history")
 
     # ─────────────────────── event bus ───────────────────────
 
@@ -839,7 +1045,7 @@ class SboomCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         """Fallback poll — если push не приходят."""
         # Во время обрыва/реконнекта poll бессмысленен: запрос уйдёт в мёртвый
         # сокет. Супервизор уже переподключается — отдаём последний known state.
-        if self.client.disconnected.is_set():
-            return {"state": self.state, "track": self.track}
-        await self._refresh_state_and_track(notify=False)
+        if not (self._transport_paused or self.client.disconnected.is_set() or self._poll_lock.locked()):
+            async with self._poll_lock:
+                await self._refresh_state_and_track(notify=False)
         return {"state": self.state, "track": self.track}

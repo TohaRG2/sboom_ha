@@ -79,7 +79,11 @@
           "lyrics_netease_fallback": "Use NetEase as a fallback lyrics source",
           "lyrics_offset": "Lyrics timing offset, seconds (+ earlier / − later)",
           "karaoke_fill": "Karaoke fill (highlight the line as it is sung)",
-          "panel_enabled": "Show the player panel in the sidebar"
+          "panel_enabled": "Show the player panel in the sidebar",
+          "enable_tv_controls": "Experimental TV controls"
+        },
+        "data_description": {
+          "enable_tv_controls": "Enable input, channel and settings actions for this paired Sber TV."
         }
       }
     }
@@ -112,6 +116,21 @@
       },
       "find_remote": {
         "name": "Find remote"
+      },
+      "tv_show_inputs": {
+        "name": "Show inputs"
+      },
+      "tv_next_input": {
+        "name": "Next input"
+      },
+      "tv_channel_up": {
+        "name": "Next channel"
+      },
+      "tv_channel_down": {
+        "name": "Previous channel"
+      },
+      "tv_settings": {
+        "name": "Open settings"
       }
     },
     "number": {
@@ -125,6 +144,9 @@
       },
       "mute": {
         "name": "Mute"
+      },
+      "enable_tv_controls": {
+        "name": "Experimental TV controls"
       }
     },
     "select": {
@@ -278,9 +300,41 @@
     },
     "no_loaded_speakers": {
       "message": "No loaded SBoom speakers match this call. Check that the integration is set up and the device is targeted correctly."
+    },
+    "tv_device_required": {
+      "message": "Select a device that matches exactly one loaded SBoom entry."
+    },
+    "tv_controls_disabled": {
+      "message": "Enable Experimental TV controls in the options for this TV."
+    },
+    "tv_not_paired": {
+      "message": "Pair this TV before sending TV actions."
+    },
+    "tv_action_timeout": {
+      "message": "The TV did not respond in time. Check the TV screen before trying again."
+    },
+    "tv_connection_unavailable": {
+      "message": "The TV connection is unavailable. Check that the TV is on and connected to the network."
+    },
+    "tv_action_unconfirmed": {
+      "message": "The TV did not confirm the action."
     }
   },
   "services": {
+    "tv_action": {
+      "name": "Sber TV action (beta)",
+      "description": "Send an input, channel or settings action to a paired Sber TV.",
+      "fields": {
+        "device_id": {
+          "name": "TV",
+          "description": "A paired Sber TV with Experimental TV controls enabled."
+        },
+        "command": {
+          "name": "Command",
+          "description": "The action to send to the TV."
+        }
+      }
+    },
     "refresh_metadata": {
       "name": "Refresh metadata",
       "description": "Force-fetch the current track and speaker state without waiting for the poll cycle.",
@@ -361,6 +415,17 @@
       "refresh_metadata": "Refresh metadata",
       "find_remote": "Find remote",
       "bt_pairing": "Bluetooth pairing"
+    }
+  },
+  "selector": {
+    "tv_command": {
+      "options": {
+        "show_inputs": "Show inputs",
+        "next_input": "Next input",
+        "channel_up": "Next channel",
+        "channel_down": "Previous channel",
+        "settings": "Open settings"
+      }
     }
   }
 }
