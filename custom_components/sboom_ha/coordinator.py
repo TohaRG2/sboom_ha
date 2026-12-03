@@ -61,6 +61,7 @@ from .hw_monitor import HwMonitor
 from .lyrics_client import Lyrics
 from .lyrics_manager import LyricsManager
 from .play_history import async_get_play_history, listening_item
+from .raw_channel import RawChannel
 
 # Event types для HA event bus.
 EVENT_TRACK_CHANGED = "sboom_track_changed"
@@ -187,6 +188,7 @@ class SboomCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self._unreachable_since: float | None = None  # monotonic timestamp
         self._supervisor_task: asyncio.Task | None = None
         self._transport_lease_lock = asyncio.Lock()
+        self._cast_channel_lock = asyncio.Lock()
         self._poll_lock = asyncio.Lock()
         self._transport_close_task: asyncio.Task[None] | None = None
         self._stop_task: asyncio.Task[None] | None = None
@@ -300,18 +302,31 @@ class SboomCoordinator(DataUpdateCoordinator[dict[str, Any]]):
     @asynccontextmanager
     async def async_transport_lease(self) -> AsyncIterator[None]:
         """Освободить локальный сокет до выхода заёмщика из контекста."""
-        await self._transport_lease_lock.acquire()
-        try:
+        async with self._cast_channel_lock:
+            await self._transport_lease_lock.acquire()
+            try:
+                if self._stopping:
+                    raise RuntimeError("coordinator is stopping")
+                await _join_cleanup(self._start_transport_close())
+                if self._stopping:
+                    raise RuntimeError("coordinator is stopping")
+                yield
+            finally:
+                self._transport_lease_lock.release()
+                if not self._stopping:
+                    self._start_supervisor()
+
+    @asynccontextmanager
+    async def async_cast_channel(self) -> AsyncIterator[RawChannel]:
+        """Borrow a logical channel while native polling and push stay active."""
+        async with self._cast_channel_lock:
             if self._stopping:
                 raise RuntimeError("coordinator is stopping")
-            await _join_cleanup(self._start_transport_close())
-            if self._stopping:
-                raise RuntimeError("coordinator is stopping")
-            yield
-        finally:
-            self._transport_lease_lock.release()
-            if not self._stopping:
-                self._start_supervisor()
+            channel = self.client.open_raw_channel()
+            try:
+                yield channel
+            finally:
+                await _join_cleanup(asyncio.create_task(channel.close()))
 
     async def _probe_hw_capabilities(self) -> None:
         """Один раз при старте: определить аппаратные capability модели."""
