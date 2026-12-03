@@ -72,6 +72,7 @@ from .const import (
     WS_PING_INTERVAL_SEC,
     WS_PING_TIMEOUT_SEC,
 )
+from .raw_channel import RawChannel
 
 
 def _detect_headers_kwarg() -> str:
@@ -128,6 +129,7 @@ class SberSpeakerClient:
         self._ws: websockets.WebSocketClientProtocol | None = None
         self._listener_task: asyncio.Task | None = None
         self._pending: dict[str, asyncio.Future] = {}
+        self._raw_channel: RawChannel | None = None
         self._lock = asyncio.Lock()
         # Выставляется при выходе из _listen_loop (обрыв связи). Супервизор
         # ждёт это событие, чтобы среагировать на разрыв мгновенно, не дожидаясь
@@ -178,9 +180,13 @@ class SberSpeakerClient:
         self._listener_task = asyncio.create_task(self._listen_loop(), name="sboom-listener")
 
     async def close(self) -> None:
+        channel = self._raw_channel
+        if channel is not None:
+            await channel.close()
         if self._listener_task:
-            self._listener_task.cancel()
-            self._listener_task = None
+            listener, self._listener_task = self._listener_task, None
+            listener.cancel()
+            await asyncio.gather(listener, return_exceptions=True)
         if self._ws:
             try:
                 await self._ws.close()
@@ -453,11 +459,55 @@ class SberSpeakerClient:
         try:
             async with asyncio.timeout(timeout):
                 async with self._lock:
+                    if msg_id in self._pending:
+                        raise ValueError("duplicate message id")
                     self._pending[msg_id] = fut
                     await ws.send(envelope)
                 return await fut
         finally:
-            self._pending.pop(msg_id, None)
+            if self._pending.get(msg_id) is fut:
+                self._pending.pop(msg_id, None)
+            if fut.done() and not fut.cancelled():
+                # Disconnect may resolve the future while send() is still unwinding.
+                fut.exception()
+
+    def open_raw_channel(self) -> RawChannel:
+        """Open an exclusive logical channel on this exact TLS connection.
+
+        The caller must validate peer_certificate before sending its own
+        credentials. SBoom keeps sole ownership of the socket and its reader.
+        """
+        ws = self._ws
+        if (ws is None or self._disconnected.is_set() or self._listener_task is None
+                or self._listener_task.done()):
+            raise ConnectionError("not connected")
+        if self._raw_channel is not None:
+            raise RuntimeError("raw channel already open")
+        transport = getattr(ws, "transport", None)
+        tls = transport.get_extra_info("ssl_object") if transport is not None else None
+        certificate = tls.getpeercert(binary_form=True) if tls is not None else None
+        if not isinstance(certificate, bytes) or not certificate:
+            raise ConnectionError("TLS peer certificate unavailable")
+
+        async def request(raw: bytes, message_id: str) -> bytes:
+            if channel.closed or self._ws is not ws or self._disconnected.is_set():
+                raise ConnectionError("physical connection changed")
+            return await self.send_raw_request(raw, message_id)
+
+        async def write(raw: bytes) -> None:
+            async with asyncio.timeout(5):
+                async with self._lock:
+                    if channel.closed or self._ws is not ws or self._disconnected.is_set():
+                        raise ConnectionError("physical connection changed")
+                    await ws.send(raw)
+
+        def detach() -> None:
+            if self._raw_channel is channel:
+                self._raw_channel = None
+
+        channel = RawChannel(certificate, request, write, detach)
+        self._raw_channel = channel
+        return channel
 
     async def _listen_loop(self) -> None:
         assert self._ws is not None
@@ -473,6 +523,9 @@ class SberSpeakerClient:
                     if not fut.done():
                         fut.set_result(msg)
                     continue
+
+                if self._raw_channel is not None and parsed.get(10) == 1:
+                    self._raw_channel.feed(msg)
 
                 if self._on_event:
                     try:
@@ -490,6 +543,8 @@ class SberSpeakerClient:
         finally:
             # Разбудить супервизор: связь мертва, нужно реконнектиться.
             self._disconnected.set()
+            if self._raw_channel is not None:
+                self._raw_channel.abort()
             # Отменить ожидающие запросы, чтобы они не висели до таймаута.
             for fut in self._pending.values():
                 if not fut.done():
