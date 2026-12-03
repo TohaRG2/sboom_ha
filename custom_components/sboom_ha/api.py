@@ -98,10 +98,6 @@ class PairTimeout(Exception):
     """Колонка не подтвердила pair (нет нажатия '+' за timeout)."""
 
 
-class AuthError(Exception):
-    """Колонка отвергла наш токен/UUID."""
-
-
 class SberSpeakerClient:
     """Persistent WS-клиент колонки.
 
@@ -303,9 +299,11 @@ class SberSpeakerClient:
         return _parse_paired_bt(resp)
 
     async def get_scanned_bt_devices(self) -> list[BluetoothDevice]:
-        """op=21 — список найденных при сканировании Bluetooth-устройств."""
-        resp = await self._request_response(_field(OP_GET_SCANNED_BT, 2, _field(1, 2, b"")))
-        return _parse_scanned_bt(resp)
+        """op=21 — поиск устройств с отдельным таймаутом для сканирования."""
+        resp = await self._request_response(
+            _field(OP_GET_SCANNED_BT, 2, _field(1, 2, b"")), timeout=15
+        )
+        return self.parse_scanned_bt(resp)
 
     async def bt_device_command(self, mac: str, cmd: int) -> None:
         """op=20 — команда BT-устройству по MAC.
@@ -365,8 +363,10 @@ class SberSpeakerClient:
         await self._send_media_command(cmd)
 
     async def seek_to(self, position_sec: int) -> None:
-        # seek-операция: единица — секунды (наблюдаемое поведение)
-        cast = _field(OP_SET_TRACK_POS, 2, _field(1, 0, int(position_sec)))
+        # seek-операция: единица — секунды (наблюдаемое поведение).
+        # clamp обязателен: varint кодирует отрицательные числа мусором
+        # (-1 ушло бы на колонку как 127).
+        cast = _field(OP_SET_TRACK_POS, 2, _field(1, 0, max(0, int(position_sec))))
         await self._fire_and_forget(cast)
 
     async def set_playback_speed(self, rate: float) -> None:
@@ -430,18 +430,34 @@ class SberSpeakerClient:
             await ws.send(self._envelope(str(uuid.uuid4()), request_data))
 
     async def _request_response(self, request_data: bytes, timeout: float = 5.0) -> bytes:
+        req_id = str(uuid.uuid4())
+        return await self.send_raw_request(
+            self._envelope(req_id, request_data), req_id, timeout=timeout
+        )
+
+    async def send_raw_request(
+        self, envelope: bytes, msg_id: str, timeout: float = 5.0
+    ) -> bytes:
+        """Отправить ГОТОВЫЙ envelope и дождаться ответа с тем же msg_id.
+
+        Публичная точка для нестандартных конвертов (ServerAction/deeplink,
+        см. `_deeplink.py`): инкапсулирует `_ws`/`_pending`/`_lock`, чтобы
+        внешние модули не зависели от приватных внутренностей клиента
+        (аудит #16). Listener сопоставляет ответ по `msg_id` в конверте.
+        Один таймаут ограничивает очередь отправки, запись в WebSocket и ответ.
+        """
         ws = self._ws
         if not ws:
             raise RuntimeError("not connected")
-        req_id = str(uuid.uuid4())
         fut: asyncio.Future = asyncio.get_running_loop().create_future()
-        self._pending[req_id] = fut
         try:
-            async with self._lock:
-                await ws.send(self._envelope(req_id, request_data))
-            return await asyncio.wait_for(fut, timeout=timeout)
+            async with asyncio.timeout(timeout):
+                async with self._lock:
+                    self._pending[msg_id] = fut
+                    await ws.send(envelope)
+                return await fut
         finally:
-            self._pending.pop(req_id, None)
+            self._pending.pop(msg_id, None)
 
     async def _listen_loop(self) -> None:
         assert self._ws is not None

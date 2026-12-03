@@ -76,3 +76,24 @@ play_music:
             - playlist
             - podcast
             - abook
+
+tv_action:
+  fields:
+    device_id:
+      required: true
+      selector:
+        device:
+          integration: sboom_ha
+          multiple: false
+    command:
+      required: true
+      selector:
+        select:
+          mode: dropdown
+          translation_key: tv_command
+          options:
+            - show_inputs
+            - next_input
+            - channel_up
+            - channel_down
+            - settings

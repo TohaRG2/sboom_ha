@@ -21,6 +21,8 @@ await Promise.all([
   import(`./components/sboom-track-row.js${_q}`),
   import(`./components/sboom-tile.js${_q}`),
   import(`./components/sboom-browse.js${_q}`),
+  import(`./components/sboom-equalizer.js${_q}`),
+  import(`./components/sboom-bluetooth.js${_q}`),
 ]);
 
 import { html, css, nothing } from "./lit-base.js";
@@ -100,6 +102,12 @@ class SboomPanel extends SboomFeedBase {
   get _deviceName() {
     const d = this._devices.find((x) => x.entry_id === this._entryId);
     return d?.name || "SberBoom";
+  }
+
+  // serial активной колонки — мост к сущностям эквалайзера sberhome
+  get _serial() {
+    const d = this._devices.find((x) => x.entry_id === this._entryId);
+    return d?.serial || null;
   }
 
   // хук базы: новое состояние → пересчитать ambient glow из обложки
@@ -369,6 +377,14 @@ class SboomPanel extends SboomFeedBase {
         sboom-browse {
           display: block;
         }
+        sboom-equalizer {
+          display: block;
+          margin-top: 16px;
+        }
+        sboom-bluetooth {
+          display: block;
+          margin-top: 16px;
+        }
 
         @media (max-width: 820px) {
           .wrap {
@@ -460,6 +476,17 @@ class SboomPanel extends SboomFeedBase {
               ></sboom-controls>
             </div>
           </div>
+
+          <!-- параметры звука — прямо под карточкой с обложкой -->
+          <sboom-equalizer
+            .hass=${this.hass}
+            .serial=${this._serial}
+          ></sboom-equalizer>
+          <sboom-bluetooth
+            .hass=${this.hass}
+            .entryId=${this._entryId}
+            .connected=${!!connected}
+          ></sboom-bluetooth>
         </section>
 
         <section class="right">
@@ -467,6 +494,10 @@ class SboomPanel extends SboomFeedBase {
             .hass=${this.hass}
             .entryId=${this._entryId}
             .currentTrackId=${this._state?.track?.track_id}
+            .historyTrackKey=${this._state?.track ? JSON.stringify([
+              this._state.track.track_id, this._state.track.media_source,
+              this._state.track.title, this._state.track.artists, this._state.track.playing,
+            ]) : ""}
           ></sboom-browse>
         </section>
       </div>

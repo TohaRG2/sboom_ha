@@ -43,6 +43,16 @@ class ConfigEntryNotReady(HomeAssistantError):
     """stub: setup не готов, HA повторит попытку."""
 
 
+class Unauthorized(HomeAssistantError):
+    def __init__(self, *, context, permission=None):
+        super().__init__("Unauthorized")
+        self.context = context
+
+
+class UnknownUser(Unauthorized):
+    pass
+
+
 class ServiceValidationError(HomeAssistantError):
     """Stub: ошибка валидации service call."""
 
@@ -67,6 +77,11 @@ class _FakeBus:
     def async_fire(self, event_type: str, event_data: dict[str, Any] | None = None) -> None:
         self.fired.append((event_type, dict(event_data or {})))
 
+    def async_listen_once(self, event_type: str, listener) -> None:
+        # Стаб: слушателей не вызываем, только фиксируем регистрацию.
+        self.listeners = getattr(self, "listeners", [])
+        self.listeners.append((event_type, listener))
+
 
 def callback(fn):
     """Stub @callback decorator (no-op)."""
@@ -79,6 +94,7 @@ class ServiceCall:
     domain: str = ""
     service: str = ""
     data: dict[str, Any] = field(default_factory=dict)
+    context: Any = field(default_factory=lambda: types.SimpleNamespace(user_id=None))
 
 
 class _FakeDeviceRegistry:
@@ -144,6 +160,10 @@ class _FakeConfigEntries:
         self.reloaded.append(entry_id)
 
     def async_entries(self, domain=None):
+        return list(self._entries.values())
+
+    def async_loaded_entries(self, domain=None):
+        # Стаб не отслеживает состояние — считаем все добавленные загруженными.
         return list(self._entries.values())
 
 
@@ -606,6 +626,12 @@ class DataUpdateCoordinator(_Generic):
 
 
 class CoordinatorEntity(_Generic):
+    _context = None
+    registry_entry = None
+
+    def async_set_context(self, context) -> None:
+        self._context = context
+
     def __init__(self, coordinator) -> None:
         self.coordinator = coordinator
         self.hass = getattr(coordinator, "hass", None)
@@ -680,6 +706,11 @@ class Platform(str, Enum):
 class EntityCategory(str, Enum):
     DIAGNOSTIC = "diagnostic"
     CONFIG = "config"
+
+
+class RegistryEntryDisabler(str, Enum):
+    INTEGRATION = "integration"
+    USER = "user"
 
 
 CONTENT_TYPE_MULTIPART = "multipart/x-mixed-replace; boundary={}"
@@ -766,6 +797,13 @@ class _SourceType(str, Enum):
     BLUETOOTH = "bluetooth"
 
 
+@dataclass(frozen=True, kw_only=True)
+class _EntityDescription:
+    key: str
+    translation_key: str | None = None
+    icon: str | None = None
+
+
 class ButtonEntity:
     pass
 
@@ -832,6 +870,9 @@ def install_stubs() -> None:
 
     ha = _make_module("homeassistant")
     ha._SBOOM_STUB = True
+    _make_module("homeassistant.auth")
+    _make_module("homeassistant.auth.permissions")
+    _make_module("homeassistant.auth.permissions.const", POLICY_CONTROL="control")
     _make_module(
         "homeassistant.const",
         Platform=Platform,
@@ -842,6 +883,7 @@ def install_stubs() -> None:
         CONF_PLATFORM="platform",
         CONF_TYPE="type",
         PERCENTAGE="%",
+        EVENT_HOMEASSISTANT_STOP="homeassistant_stop",
     )
     _make_module(
         "homeassistant.core",
@@ -857,6 +899,8 @@ def install_stubs() -> None:
         ConfigEntryNotReady=ConfigEntryNotReady,
         ConfigEntryAuthFailed=ConfigEntryAuthFailed,
         ServiceValidationError=ServiceValidationError,
+        Unauthorized=Unauthorized,
+        UnknownUser=UnknownUser,
         InvalidDeviceAutomationConfig=type(
             "InvalidDeviceAutomationConfig", (HomeAssistantError,), {}
         ),
@@ -875,12 +919,20 @@ def install_stubs() -> None:
         AbortFlow=AbortFlow,
     )
 
-    import voluptuous as _vol
-
     _make_module("homeassistant.helpers")
     _make_module(
         "homeassistant.helpers.config_validation",
         config_entry_only_config_schema=lambda _domain: _vol.Schema(dict),
+    )
+    _make_module(
+        "homeassistant.helpers.entity_registry",
+        RegistryEntryDisabler=RegistryEntryDisabler,
+        async_get=lambda hass: hass.data.setdefault("entity_registry", {}),
+        async_entries_for_device=lambda registry, device_id, **kwargs: registry[device_id],
+        async_entries_for_config_entry=lambda registry, entry_id: [
+            entity for group in registry.values() for entity in group
+            if entity.config_entry_id == entry_id
+        ],
     )
     _make_module(
         "homeassistant.helpers.update_coordinator",
@@ -940,6 +992,8 @@ def install_stubs() -> None:
         CalendarEvent=CalendarEvent,
     )
     # ── device automation (trigger/action) ──
+    import voluptuous as _vol
+
     _dev_autom_base = _vol.Schema(
         {
             _vol.Required("platform"): str,
@@ -973,10 +1027,34 @@ def install_stubs() -> None:
         TriggerActionType=object,
         TriggerInfo=object,
     )
-    _make_module("homeassistant.components.sensor", SensorEntity=SensorEntity)
-    _make_module("homeassistant.components.button", ButtonEntity=ButtonEntity)
+    class SensorStateClass(str, Enum):
+        MEASUREMENT = "measurement"
+        TOTAL = "total"
+        TOTAL_INCREASING = "total_increasing"
+
+    class SensorDeviceClass(str, Enum):
+        TIMESTAMP = "timestamp"
+        ENUM = "enum"
+        ILLUMINANCE = "illuminance"
+        TEMPERATURE = "temperature"
+
+    _make_module(
+        "homeassistant.components.sensor",
+        SensorEntity=SensorEntity,
+        SensorStateClass=SensorStateClass,
+        SensorDeviceClass=SensorDeviceClass,
+    )
+    _make_module(
+        "homeassistant.components.button",
+        ButtonEntity=ButtonEntity,
+        ButtonEntityDescription=_EntityDescription,
+    )
     _make_module("homeassistant.components.number", NumberEntity=NumberEntity)
-    _make_module("homeassistant.components.switch", SwitchEntity=SwitchEntity)
+    _make_module(
+        "homeassistant.components.switch",
+        SwitchEntity=SwitchEntity,
+        SwitchEntityDescription=_EntityDescription,
+    )
     _make_module("homeassistant.components.select", SelectEntity=SelectEntity)
     _make_module(
         "homeassistant.components.zeroconf",

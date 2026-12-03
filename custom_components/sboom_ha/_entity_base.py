@@ -2,8 +2,10 @@
 from __future__ import annotations
 
 from collections.abc import Awaitable
+from contextvars import ContextVar
 
 from homeassistant.config_entries import ConfigEntry
+from homeassistant.core import Context, callback
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.device_registry import DeviceInfo
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
@@ -18,6 +20,9 @@ from .const import (
     DOMAIN,
 )
 from .coordinator import SboomCoordinator
+from .helpers import sber_device_id
+
+_tv_call_context: ContextVar[Context | None] = ContextVar("sboom_tv_call_context", default=None)
 
 
 class SboomEntity(CoordinatorEntity[SboomCoordinator]):
@@ -29,13 +34,16 @@ class SboomEntity(CoordinatorEntity[SboomCoordinator]):
         super().__init__(coordinator)
         self._entry = entry
         host = entry.data[CONF_HOST]
-        device_id = entry.data.get(CONF_DEVICE_ID) or host
+        device_id = sber_device_id(entry)
         self._device_unique_prefix = f"{DOMAIN}_{device_id}"
 
         # Полный набор полей DeviceInfo. None-поля HA проигнорирует, поэтому
         # для manual flow (без zeroconf) часть полей просто не будет показана.
         self._attr_device_info = DeviceInfo(
-            identifiers={(DOMAIN, device_id)},
+            # Общий с sberhome identifier ("sber_speaker", <serial>) — HA сольёт
+            # обе интеграции колонки в одну карточку устройства (медиа отсюда,
+            # настройки/эквалайзер из sberhome). Ключ — общий serial колонки.
+            identifiers={(DOMAIN, device_id), ("sber_speaker", device_id)},
             name=entry.data.get(CONF_DEVICE_NAME) or f"SberBoom {host}",
             manufacturer="SberDevices",
             model=entry.data.get(CONF_DEVICE_MODEL) or "SberBoom",
@@ -79,3 +87,18 @@ class SboomEntity(CoordinatorEntity[SboomCoordinator]):
                 translation_key="command_failed",
                 translation_placeholders={"action": action, "error": str(exc)},
             ) from exc
+
+
+class SboomTVControlEntity(SboomEntity):
+    """Сохраняет пользователя вызова, пока HA выполняет команду устройства."""
+
+    @callback
+    def async_set_context(self, context: Context) -> None:
+        super().async_set_context(context)
+        # HA 2024.12 может запустить метод сущности в отдельной задаче.
+        # Следующий вызов той же сущности уже может сменить общий Entity._context.
+        _tv_call_context.set(context)
+
+    @property
+    def tv_call_context(self) -> Context | None:
+        return _tv_call_context.get()
