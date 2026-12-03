@@ -8,7 +8,8 @@ import random
 import re
 import time
 from collections import deque
-from collections.abc import Callable
+from collections.abc import AsyncIterator, Callable
+from contextlib import asynccontextmanager
 from dataclasses import replace
 from datetime import timedelta
 from typing import Any
@@ -99,6 +100,21 @@ COMMAND_SPECS: dict[str, tuple[str, str | None]] = {
 _REFRESH_ACTIONS = frozenset({"volume", "mute", "unmute"})
 
 
+async def _join_cleanup(task: asyncio.Task[None]) -> None:
+    """Дождаться освобождения ресурсов даже при повторной отмене ожидающего."""
+    cancelled = None
+    try:
+        while not task.done():
+            try:
+                await asyncio.shield(task)
+            except asyncio.CancelledError as exc:
+                cancelled = exc
+        task.result()
+    finally:
+        if cancelled is not None:
+            raise cancelled
+
+
 def _coerce_value(kind: str, value: Any) -> Any:
     """Привести value из JSON/сервиса к типу, ожидаемому методом клиента."""
     if kind == "int":
@@ -170,6 +186,10 @@ class SboomCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self.connected: bool = False  # доступность колонки (для entity.available)
         self._unreachable_since: float | None = None  # monotonic timestamp
         self._supervisor_task: asyncio.Task | None = None
+        self._transport_lease_lock = asyncio.Lock()
+        self._poll_lock = asyncio.Lock()
+        self._transport_close_task: asyncio.Task[None] | None = None
+        self._stop_task: asyncio.Task[None] | None = None
         self._stopping = False
         # Подписчики на остановку координатора (unload/reload entry) —
         # напр. push-подписка панели, которой нужно терминальное событие,
@@ -233,6 +253,7 @@ class SboomCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         реконнекты при обрывах ведёт фоновый supervisor.
         """
         self._stopping = False
+        self._stop_task = None
         await self.lyrics.async_load()
         try:
             await self._connect_and_sync()
@@ -248,9 +269,49 @@ class SboomCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         # параллельны. Сбой любого — просто «нет capability».
         await self._probe_hw_capabilities()
 
+        self._start_supervisor()
+
+    @property
+    def _transport_paused(self) -> bool:
+        return self._stopping or self._transport_lease_lock.locked()
+
+    def _start_supervisor(self) -> None:
+        self._transport_close_task = None
         self._supervisor_task = self.hass.async_create_background_task(
             self._supervisor(), name=f"{DOMAIN}-supervisor"
         )
+
+    async def _close_transport(self) -> None:
+        """Дождаться супервизора и текущего опроса перед передачей сокета."""
+        if self._supervisor_task is not None:
+            self._supervisor_task.cancel()
+            await asyncio.gather(self._supervisor_task, return_exceptions=True)
+            self._supervisor_task = None
+        async with self._poll_lock:
+            # Супервизор мог быть отменён до первого шага или во время backoff.
+            await self.client.close()
+
+    def _start_transport_close(self) -> asyncio.Task[None]:
+        # Выгрузка и арендатор могут ждать одного закрытия.
+        if self._transport_close_task is None:
+            self._transport_close_task = asyncio.create_task(self._close_transport())
+        return self._transport_close_task
+
+    @asynccontextmanager
+    async def async_transport_lease(self) -> AsyncIterator[None]:
+        """Освободить локальный сокет до выхода заёмщика из контекста."""
+        await self._transport_lease_lock.acquire()
+        try:
+            if self._stopping:
+                raise RuntimeError("coordinator is stopping")
+            await _join_cleanup(self._start_transport_close())
+            if self._stopping:
+                raise RuntimeError("coordinator is stopping")
+            yield
+        finally:
+            self._transport_lease_lock.release()
+            if not self._stopping:
+                self._start_supervisor()
 
     async def _probe_hw_capabilities(self) -> None:
         """Один раз при старте: определить аппаратные capability модели."""
@@ -340,6 +401,11 @@ class SboomCoordinator(DataUpdateCoordinator[dict[str, Any]]):
 
     async def async_stop(self) -> None:
         self._stopping = True
+        if self._stop_task is None:
+            self._stop_task = asyncio.create_task(self._finish_stop())
+        await _join_cleanup(self._stop_task)
+
+    async def _finish_stop(self) -> None:
         for listener in list(self._stop_listeners):
             try:
                 listener()
@@ -347,27 +413,30 @@ class SboomCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 _LOGGER.exception("stop-listener координатора упал")
         self._stop_listeners.clear()
         self._set_connected(False)
-        if self._supervisor_task:
-            self._supervisor_task.cancel()
-            self._supervisor_task = None
-        await self.client.close()
-        task = self._listening_task
-        if task is not None:
-            try:
-                await asyncio.wait_for(asyncio.shield(task), timeout=5)
-            except TimeoutError:
-                task.cancel()
-                await asyncio.gather(task, return_exceptions=True)
-            self._listening_pending.clear()
-        # Флашим отложенный (debounced) save лирики сейчас: после unload
-        # запланированный async_delay_save писал бы в Store мёртвого entry.
-        await self.lyrics.async_flush()
+        transport_close = self._start_transport_close()
+        try:
+            task = self._listening_task
+            if task is not None:
+                try:
+                    await asyncio.wait_for(asyncio.shield(task), timeout=5)
+                except TimeoutError:
+                    task.cancel()
+                    await asyncio.gather(task, return_exceptions=True)
+                self._listening_pending.clear()
+            # Флашим отложенный (debounced) save лирики сейчас: после unload
+            # запланированный async_delay_save писал бы в Store мёртвого entry.
+            await self.lyrics.async_flush()
+        finally:
+            # После unload HA может тут же открыть сокет нового координатора.
+            # Даже после закрытия нашего клиента внешний заёмщик ещё работает.
+            async with self._transport_lease_lock:
+                await transport_close
 
     # ─────────────────────── connection supervisor ───────────────────────
 
     async def _supervisor(self) -> None:
         attempt = 0
-        while not self._stopping:
+        while not self._transport_paused:
             session_started: float | None = None
             try:
                 # Первый заход: connect уже выполнен синхронно в async_start,
@@ -381,7 +450,7 @@ class SboomCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 # keep-alive шлём дополнительно как application-level страховку
                 # (эффект не изолирован — см. OP_KEEP_ALIVE в const.py).
                 # Track-changes приходят push-events через _handle_event.
-                while not self._stopping:
+                while not self._transport_paused:
                     # Ждём либо истечения keepalive-интервала, либо сигнала
                     # обрыва от listen-loop — что наступит раньше. Так разрыв
                     # ловится мгновенно, а не через ~keepalive_interval секунд.
@@ -406,7 +475,7 @@ class SboomCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             finally:
                 await self.client.close()
 
-            if self._stopping:
+            if self._transport_paused:
                 break
 
             # Backoff-серия сбрасывается только если сессия прожила достаточно
@@ -464,6 +533,8 @@ class SboomCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             if value is None:
                 raise ValueError(f"{action} requires value")
             value = _coerce_value(value_kind, value)
+        if self._transport_paused:
+            raise RuntimeError("speaker unavailable")
         method = getattr(self.client, method_name)
         if value_kind is None:
             await method()
@@ -497,7 +568,7 @@ class SboomCoordinator(DataUpdateCoordinator[dict[str, Any]]):
 
         async with self._bluetooth_lock:
             # Доступность может измениться, пока запрос ожидает блокировку.
-            if not self.connected or self._stopping:
+            if not self.connected or self._transport_paused:
                 raise RuntimeError("speaker unavailable")
             scanned = self.scanned_bt
             if action == "scan":
@@ -974,7 +1045,7 @@ class SboomCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         """Fallback poll — если push не приходят."""
         # Во время обрыва/реконнекта poll бессмысленен: запрос уйдёт в мёртвый
         # сокет. Супервизор уже переподключается — отдаём последний known state.
-        if self.client.disconnected.is_set():
-            return {"state": self.state, "track": self.track}
-        await self._refresh_state_and_track(notify=False)
+        if not (self._transport_paused or self.client.disconnected.is_set() or self._poll_lock.locked()):
+            async with self._poll_lock:
+                await self._refresh_state_and_track(notify=False)
         return {"state": self.state, "track": self.track}
