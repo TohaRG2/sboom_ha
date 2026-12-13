@@ -111,13 +111,22 @@ class SboomBrowse extends LitElement {
   }
 
   updated(changed) {
-    if (changed.has("currentTrackId") || changed.has("historyTrackKey")) this._historyRevision += 1;
+    const sourceChanged = this.pairId && changed.has("stereo") &&
+      changed.get("stereo")?.source_entry_id !== this.stereo?.source_entry_id;
+    if (sourceChanged || changed.has("currentTrackId") || changed.has("historyTrackKey")) this._historyRevision += 1;
     if (changed.has("entryId") || changed.has("pairId")) {
       this._cancelRequests();
       // Смена колонки — сброс в корень + перечитать очередь.
       this._stack = [{ kind: "queue" }];
       this._query = "";
       this._queue = [];
+      this._queueFetched = false;
+      if (this.hass) this._fetchQueue();
+    } else if (sourceChanged) {
+      clearTimeout(this._queueSync);
+      this._queueRequest++;
+      this._queue = [];
+      this._queueLoading = false;
       this._queueFetched = false;
       if (this.hass) this._fetchQueue();
     } else if (

@@ -74,7 +74,10 @@ class SboomHistory extends LitElement {
       if (request !== this._requestId || user !== this.hass?.user?.id || entry !== this.entryId || scope !== this._scope) return;
       this._items = Array.isArray(result?.items) ? result.items : [];
     } catch (error) {
-      if (request === this._requestId && user === this.hass?.user?.id) this._error = error.message || String(error);
+      if (request === this._requestId && user === this.hass?.user?.id && pair === this.pairId) {
+        if (pair && scope === "played") this._items = [];
+        this._error = error.message || String(error);
+      }
     } finally {
       if (request === this._requestId && user === this.hass?.user?.id) this._busy = false;
     }

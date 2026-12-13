@@ -178,8 +178,8 @@ export class SboomFeedBase extends LitElement {
     if (state?.terminated || state?.topology_changed) {
       this._teardownFeed();
       this._onDeviceSelected();
-      if (state.terminated) this._retryFeed(2000);
-      else this._ensureFeed();
+      if (state.topology_changed) this._ensureFeed();
+      else this._retryFeed(2000);
       return;
     }
     if (!state || (state.pair_id || null) !== this._pairId) return;

@@ -271,3 +271,20 @@ test("Idle pair explains missing media source inline and clears it on new playba
   await browse._fetchQueue();
   assert.doesNotMatch(flatten(browse._renderQueue()), /Нет актуального трека пары/);
 });
+
+test("A change of metadata source invalidates the queue and played history for the same track", async () => {
+  const api = load();
+  const browse = Object.assign(api.view("browse"), {
+    pairId: id, currentTrackId: "1", stereo: { ...stereo, source_entry_id: "R" },
+  });
+  browse._queue = [{ id: "L" }];
+  browse.hass.callWS = async () => ({ queue: [{ id: "R" }] });
+  browse.updated(new Map([["stereo", { ...stereo, source_entry_id: "L" }]]));
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(browse._queue[0].id, "R");
+  assert.equal(browse._historyRevision, 1);
+  const history = Object.assign(api.view("history"), { pairId: id, _scope: "played", _items: [{ id: "L" }] });
+  history.hass.callWS = async () => { throw { code: "stereo_source_unknown", message: "Нет трека" }; };
+  await history._load();
+  assert.equal(history._items.length, 0);
+});

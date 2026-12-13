@@ -68,7 +68,9 @@ def test_discovery_uses_same_device_and_target_as_cloud(live):
     ]
 
 
-def test_stale_source_is_never_displayed(live):
+def test_stale_source_is_never_displayed(live, monkeypatch):
+    monkeypatch.setattr(stereo_player, "monotonic", lambda: 1000.0)
+    monkeypatch.setattr("sboom_ha.stereo.monotonic", lambda: 1000.0)
     hass, left, right, added = live
     left.track = None
     right.playback_updated_at = 99
@@ -91,6 +93,7 @@ def test_active_metadata_and_disabled_start_on_both_playing(live):
     payload = client.send_result.call_args.args[1]
     assert payload["pair_id"] == PAIR_ID
     assert payload["track"]["title"] == "Источник"
+    assert payload["stereo"]["source_entry_id"] == right.entry.entry_id
     assert payload["stereo"]["stereo_playback_block_code"] == "stereo_partner_busy"
     assert added[-1].media_title == "Источник"
     right.track.track_id = "different"
@@ -242,7 +245,7 @@ def test_unloading_peer_invalidates_subscription_exactly_once(live, monkeypatch)
     for unload in right.unload_callbacks:
         unload()
     notify(left)
-    client.send_message.assert_called_once_with({"topology_changed": True})
+    client.send_message.assert_called_once_with({"topology_changed": True, "terminated": True})
     ws.ws_devices(hass, client, {"id": 99})
     assert client.send_result.call_args.args[1]["pairs"] == []
     client.subscriptions[7]()

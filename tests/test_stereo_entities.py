@@ -142,9 +142,10 @@ async def test_virtual_controller_uses_one_playing_member_and_propagates_start_g
 
 
 @pytest.mark.asyncio
-async def test_pair_source_is_fresh_and_independent_of_owner():
+async def test_pair_source_is_fresh_and_independent_of_owner(monkeypatch):
     from sboom_ha.stereo_player import metadata_source
 
+    monkeypatch.setattr("sboom_ha.stereo_player.monotonic", lambda: 1000.0)
     hass, left, right = pair()
     added = []
     for member in (left, right):

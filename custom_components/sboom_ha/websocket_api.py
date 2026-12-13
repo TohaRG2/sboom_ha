@@ -177,7 +177,10 @@ def _state_payload(
             "version": hass.data.get(f"{DOMAIN}_version"),
             "state": None,
             "track": _serialize_track(source.track, source.current_cover()) if source else None,
-            "stereo": coordinator.attributes(),
+            "stereo": {
+                **coordinator.attributes(),
+                "source_entry_id": source.entry.entry_id if source else None,
+            },
         }
     return {
         "connected": coordinator.connected,
@@ -307,7 +310,11 @@ def ws_subscribe(
         nonlocal ended
         if not ended:
             ended = True
-            _emit({"topology_changed": True})
+            change = {"topology_changed": True}
+            if not isinstance(target, StereoTarget):
+                # Older physical-only clients reconnect on terminated.
+                change["terminated"] = True
+            _emit(change)
 
     @callback
     def _forward() -> None:
