@@ -48,6 +48,8 @@ class SboomBrowse extends LitElement {
       _navLoading: { type: Boolean, state: true },
       _pendingId: { type: String, state: true },
       _historyRevision: { type: Number, state: true },
+      _replacement: { state: true },
+      _replacing: { state: true },
     };
   }
 
@@ -77,7 +79,8 @@ class SboomBrowse extends LitElement {
 
   connectedCallback() {
     super.connectedCallback();
-    if (this.hass) this._fetchQueue();
+    // The first updated() loads the initial target. Reconnects need a new request.
+    if (this.hass && this.hasUpdated) this._fetchQueue();
   }
 
   disconnectedCallback() {
@@ -86,6 +89,8 @@ class SboomBrowse extends LitElement {
   }
 
   _cancelRequests() {
+    this._replacement = null;
+    this._replacing = false;
     this._generation++;
     this._reqId++;
     this._queueRequest++;
@@ -111,6 +116,7 @@ class SboomBrowse extends LitElement {
   }
 
   updated(changed) {
+    if (this._replacement && this._replacement.previous !== this._replaceTrackId) this._replacement = null;
     const sourceChanged = this.pairId && changed.has("stereo") &&
       changed.get("stereo")?.source_entry_id !== this.stereo?.source_entry_id;
     if (sourceChanged || changed.has("currentTrackId") || changed.has("historyTrackKey")) this._historyRevision += 1;
@@ -144,6 +150,7 @@ class SboomBrowse extends LitElement {
     // сдвинется сама), чтобы не пересобирать DOM под пальцем пользователя.
     if (
       changed.has("currentTrackId") &&
+      !changed.has("entryId") && !changed.has("pairId") && !sourceChanged &&
       this.hass &&
       this._active.kind === "queue" &&
       this.currentTrackId != null
@@ -330,6 +337,7 @@ class SboomBrowse extends LitElement {
     const contentId = String(track.id ?? track.track_id ?? "");
     console.info("[sboom] browse _playTrack", track.title, "contentId=", contentId);
     if (!contentId || !this._canPlay()) return;
+    if (this._replaceTrackId) return this._play(contentId, track.pt || "track", false, track);
     // Оптимистично подсвечиваем выбранный трек и честно сообщаем — колонка
     // грузит трек с заметной задержкой (несколько секунд).
     this._pendingId = contentId;
@@ -398,17 +406,53 @@ class SboomBrowse extends LitElement {
     if (item?.id && item?.kind) this._play(String(item.id), item.kind, false, item);
   }
 
+  get _replaceTrackId() {
+    const previous = this.stereo?.replace_track_id;
+    return this.pairId && previous && previous === String(this.currentTrackId) ? previous : null;
+  }
+
+  async _confirmReplacement() {
+    const pending = this._replacement;
+    this._replacement = null;
+    if (!pending || this._replacing || pending.pair !== this.pairId || pending.previous !== this._replaceTrackId) return;
+    return this._play(pending.contentId, pending.pt, false, pending.item, pending.previous);
+  }
+
+  _renderReplacement() {
+    if (this._replacing) return html`<div class="replace" role="status">Ждём паузы на обеих колонках…</div>`;
+    const pending = this._replacement;
+    if (!pending) return nothing;
+    return html`<div class="replace" role="group" aria-label="Сменить музыку">
+      <strong>${pending.item.title || "Сменить музыку"}</strong>
+      <span>Приостановить текущий трек на обеих колонках и включить выбранную музыку?</span>
+      <div>
+        <button class="section-tab" aria-pressed="true" @click=${this._confirmReplacement}>Пауза и запуск</button>
+        <button class="section-tab" @click=${() => { this._replacement = null; }}>Отмена</button>
+      </div>
+    </div>`;
+  }
+
   _canPlay() {
+    if (this._replacing) return false;
     if (!this.hass || this.isConnected === false || !targetFields(this.entryId, this.pairId)) return false;
-    if (this.stereo?.stereo_playback_blocked) {
+    if (this.stereo?.stereo_playback_blocked && !this._replaceTrackId) {
       this._toast(this.stereo.stereo_playback_block_reason || "Запуск временно недоступен", "info");
       return false;
     }
     return true;
   }
 
-  async _play(contentId, pt, silent, item = {}) {
+  async _play(contentId, pt, silent, item = {}, replaceTrack = null) {
     if (!contentId || !this._canPlay()) return;
+    if (this._replaceTrackId && !replaceTrack) {
+      this._replacement = { pair: this.pairId, previous: this._replaceTrackId, contentId, pt, item };
+      this.updateComplete?.then(() => {
+        const prompt = this.renderRoot?.querySelector(".replace");
+        prompt?.scrollIntoView({ block: "nearest" });
+        prompt?.querySelector("button")?.focus({ preventScroll: true });
+      });
+      return;
+    }
     const generation = this._generation;
     // Дедуп: один пользовательский клик может породить 2 события (pointer/
     // click + ре-рендер) — не шлём одинаковую play-команду дважды за 2с,
@@ -421,6 +465,7 @@ class SboomBrowse extends LitElement {
     }
     this._lastPlayId = playKey;
     this._lastPlayAt = now;
+    this._replacing = !!replaceTrack;
     try {
       const artists = Array.isArray(item.artists) ? item.artists
         .map((artist) => typeof artist === "string" ? artist : artist?.title || artist?.name || "")
@@ -429,6 +474,7 @@ class SboomBrowse extends LitElement {
         type: "sboom/play",
         content_id: contentId,
         pt: pt || "track",
+        ...(replaceTrack ? { replace_track_id: replaceTrack } : {}),
         ...targetFields(this.entryId, this.pairId),
         history_item: {
           title: String(item.title || contentId).slice(0, 512),
@@ -450,6 +496,8 @@ class SboomBrowse extends LitElement {
       }
       console.error("[sboom] _play WS error", err);
       this._toast(`Ошибка: ${err.message || err}`, "error");
+    } finally {
+      if (generation === this._generation && replaceTrack) this._replacing = false;
     }
   }
 
@@ -502,6 +550,19 @@ class SboomBrowse extends LitElement {
       .card {
         position: relative;
       }
+      .replace {
+        display: grid;
+        gap: 8px;
+        margin: 12px 0;
+        padding: 14px;
+        border: 1px solid var(--sb-line);
+        border-radius: var(--sb-radius-sm);
+        color: var(--sb-ink);
+        background: var(--sb-elev);
+        font-size: 14px;
+        overflow-wrap: anywhere;
+      }
+      .replace > div { display: flex; gap: 6px; flex-wrap: wrap; }
 
       /* ── Строка поиска (персистентная) ───────────────────────── */
       form {
@@ -1151,7 +1212,7 @@ class SboomBrowse extends LitElement {
     if (v.kind === "album") return this._renderAlbum(v.data || {});
     if (v.kind === "history") return html`<sboom-history
       .hass=${this.hass} .entryId=${this.entryId} .pairId=${this.pairId}
-      .startBlocked=${!!this.stereo?.stereo_playback_blocked} .refreshToken=${this._historyRevision}
+      .startBlocked=${!!this._replacing || (!!this.stereo?.stereo_playback_blocked && !this._replaceTrackId)} .refreshToken=${this._historyRevision}
       @history-play=${this._onHistoryPlay}
     ></sboom-history>`;
     return this._renderQueue();
@@ -1221,6 +1282,7 @@ class SboomBrowse extends LitElement {
             @click=${() => { this._stack = [{ kind: "history" }]; this._query = ""; }}>История</button>
         </div>
 
+        ${this._renderReplacement()}
         ${drilled
           ? html`<div class="nav">
               <button class="back" @click=${this._pop} aria-label="Назад">

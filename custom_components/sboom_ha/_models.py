@@ -26,6 +26,7 @@ class TrackInfo:
     position_sec: int | None = None
     position_ts_ms: int | None = None  # timestamp когда position был зафиксирован
     playing: bool = False
+    playing_known: bool = True  # Explicit play state is required to infer a stereo pause.
     shuffle: bool = False
     repeat: str | None = None
     explicit: bool = False

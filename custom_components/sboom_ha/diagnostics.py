@@ -110,6 +110,8 @@ def _stereo_diagnostics(coord: SboomCoordinator) -> dict[str, Any]:
     mode = device.multiroom_mode if device else None
     attrs = stereo_attributes(coord)
     playing = getattr(coord.track, "playing", None)
+    if not getattr(coord.track, "playing_known", True):
+        playing = None
     buffering = getattr(coord.track, "buffering", None)
     attempt = getattr(coord, "last_stereo_attempt", None)
     return {

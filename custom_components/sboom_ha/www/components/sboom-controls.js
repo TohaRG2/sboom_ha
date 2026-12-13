@@ -77,14 +77,19 @@ class SboomControls extends LitElement {
     return typeof v === "number" ? v : 0;
   }
 
-  async _command(action, value) {
+  async _command(action, value, channel) {
     const target = targetFields(this.entryId, this.pairId);
-    if (!this.hass || this.isConnected === false || !target || (target.pair_id && !["play", "pause"].includes(action))) return;
+    if (!this.hass || this.isConnected === false || !target) return;
+    const channelVolume = target.pair_id && action === "volume" && ["left", "right"].includes(channel)
+      && Number.isFinite(this.state?.stereo?.channel_volumes?.[channel]);
+    if (channel && !channelVolume) return;
+    if (target.pair_id && !channelVolume && !["play", "pause"].includes(action)) return;
     if (action === "play" && this._startBlocked) {
       this._toast(this._startBlockReason, "info");
       return;
     }
     const msg = { type: "sboom/command", action, ...target };
+    if (channelVolume) msg.channel = channel;
     if (value !== undefined) msg.value = value;
     try {
       const response = await this.hass.callWS(msg);
@@ -142,6 +147,26 @@ class SboomControls extends LitElement {
   }
   _onVolume(e) {
     this._command("volume", Number(e.target.value));
+  }
+
+  _renderPairVolume() {
+    const levels = this.state?.stereo?.channel_volumes;
+    if (!levels) return nothing;
+    return html`<div class="channels">
+      ${["left", "right"].map(channel => {
+        const level = levels[channel];
+        if (!Number.isFinite(level)) return nothing;
+        const left = channel === "left";
+        return html`<label class="volume">
+          <span aria-hidden="true">${left ? "Л" : "П"}</span>
+          <input type="range" min="0" max="100" step="1"
+            aria-label=${left ? "Громкость левой колонки" : "Громкость правой колонки"}
+            style=${`--pct:${level}%`} .value=${String(level)}
+            @change=${e => this._command("volume", Number(e.target.value), channel)} />
+          <span class="val">${level}%</span>
+        </label>`;
+      })}
+    </div>`;
   }
   _fmtSpeed(s) {
     return (Number.isInteger(s) ? String(s) : String(s).replace(/0+$/, "")) + "×";
@@ -298,6 +323,9 @@ class SboomControls extends LitElement {
         color: rgba(255, 255, 255, 0.7);
         padding: 4px;
       }
+      .channels { display: grid; grid-template-columns: repeat(auto-fit, minmax(126px, 1fr)); gap: 0 20px; }
+      .channels .volume { gap: 7px; min-width: 0; min-height: 28px; margin-top: 8px; font-size: 13px; font-weight: 600; }
+      .channels input { width: 100%; }
       input[type="range"] {
         flex: 1;
         min-width: 0;
@@ -420,7 +448,7 @@ class SboomControls extends LitElement {
         </button>`}
       </div>
 
-      ${this.pairId ? nothing : html`<div class="actions">
+      ${this.pairId ? this._renderPairVolume() : html`<div class="actions">
         <button
           class="ic ${this._liked ? "liked" : ""}"
           aria-label=${this._liked ? "Убрать лайк" : "Лайк"}

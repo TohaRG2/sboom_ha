@@ -351,6 +351,9 @@ def track_from_state(data: dict[str, Any]) -> TrackInfo | None:
     albums = _names(info.get("releases"))
     ti.album = albums[0] if albums else None
     ti.playing = bool(player.get("playing"))
+    ti.playing_known = isinstance(player.get("playing"), bool)
+    if "playingPending" in player:
+        ti.buffering = bool(player["playingPending"])
     ti.station_name = info.get("stationName") or None
     ti.provider = info.get("provider")
     tid = info.get("trackId")
@@ -554,6 +557,7 @@ def _parse_playback_status(
     """Статусные поля: в data (push) или в outer player{} (state)."""
     status_src = data if "playing" in data else outer
     ti.playing = bool(status_src.get("playing", False))
+    ti.playing_known = isinstance(status_src.get("playing"), bool)
     ti.shuffle = bool(status_src.get("shuffle", False))
     ti.repeat = status_src.get("repeatType")
 

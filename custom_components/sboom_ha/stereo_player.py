@@ -17,6 +17,7 @@ from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.device_registry import DeviceInfo
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
+from .api import validate_before_send
 from .coordinator import SboomCoordinator
 from .media_player import SboomMediaPlayer
 from .stereo import (
@@ -25,8 +26,10 @@ from .stereo import (
     pair_digest,
     pair_route_error,
     pair_start_error,
+    replaceable_track_id,
     resolve_stereo,
     stereo_attributes,
+    verify_selection,
 )
 
 _DATA_KEY = "sboom_ha_stereo_players"
@@ -126,6 +129,37 @@ class StereoTarget:
             "stereo_playback_block_code": info["block_code"],
             "stereo_playback_block_reason": info["block_reason"],
         }
+
+    def control_state(self) -> dict[str, Any]:
+        volumes = {}
+        for member in self.members:
+            channel = resolve_stereo(member).channel
+            level = getattr(member.state, "volume_percent", None)
+            if channel in ("left", "right") and member.connected and type(level) is int:
+                volumes[channel] = level
+        return {
+            "replace_track_id": replaceable_track_id(self.route, self.pair_id),
+            "channel_volumes": volumes,
+        }
+
+    async def set_channel_volume(self, channel: str, value: int) -> None:
+        if channel not in ("left", "right") or type(value) is not int or not 0 <= value <= 100:
+            raise ValueError("Укажите канал и громкость от 0 до 100.")
+        members = [c for c in self.members if resolve_stereo(c).channel == channel]
+        if len(members) != 1:
+            raise ValueError("Канал стереопары недоступен.")
+        member = members[0]
+        expected = resolve_stereo(member)
+
+        def check() -> None:
+            current = verify_selection(member, expected)
+            if (not member.connected or current.channel != channel or current.status != "confirmed"
+                    or current.pair_key != self.key):
+                raise StereoPlaybackError("stereo_pair_conflict", "Канал пары изменился.", {})
+
+        check()
+        with validate_before_send(check):
+            await member.async_execute("volume", value)
 
 
 def stereo_registry(hass: HomeAssistant) -> StereoPlayerRegistry:

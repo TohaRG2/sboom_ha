@@ -43,9 +43,10 @@ class SboomStereo extends LitElement {
         ${stereo.members.map(({ entry_id, channel }) => html`<div class="details">
           ${channelLabel(channel)} · ${this.devices.find(d => d.entry_id === entry_id)?.name || "не подключён"}
         </div>`)}
-        <div class="details">Для настройки громкости выберите отдельную колонку.</div>
+        ${stereo.channel_volumes ? nothing : html`<div class="details">Для настройки громкости выберите отдельную колонку.</div>`}
       ` : html`<div class="details">${channel ? html`${channel} · ` : nothing}${this._partnerName}</div>`}
-      ${stereo.stereo_playback_blocked ? html`<div class="blocked" role="status">${stereo.stereo_playback_block_reason || "Запуск временно недоступен. Проверьте партнёра стереопары."}</div>` : nothing}
+      ${stereo.replace_track_id ? html`<div class="details">Чтобы сменить музыку, выберите трек в каталоге.</div>` :
+        stereo.stereo_playback_blocked ? html`<div class="blocked" role="status">${stereo.stereo_playback_block_reason || "Запуск временно недоступен. Проверьте партнёра стереопары."}</div>` : nothing}
     </div>`;
   }
 }

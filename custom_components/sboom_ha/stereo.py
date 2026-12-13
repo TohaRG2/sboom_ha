@@ -64,6 +64,7 @@ class _PairPlayback:
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     owner: str | None = None
     pair_target: bool = False
+    replacing: bool = False
     reserved_until: float = 0.0
 
 
@@ -330,6 +331,7 @@ def _playback_error(
     *,
     pair_target: bool = False,
     pair_id: str | None = None,
+    replacing: bool = False,
 ) -> StereoPlaybackError | None:
     details = {
         "status": info.status,
@@ -359,6 +361,7 @@ def _playback_error(
     if (
         partner
         and getattr(partner, "connected", False)
+        and not replacing
         and (getattr(track, "playing", False) or getattr(track, "buffering", False))
     ):
         return StereoPlaybackError(
@@ -379,7 +382,7 @@ def _playback_error(
             "Другая колонка стереопары недоступна. Подключите её перед запуском.",
             details,
         )
-    if track is None:
+    if track is None or not track.playing_known:
         return StereoPlaybackError(
             "stereo_partner_unknown",
             "Состояние воспроизведения другой колонки стереопары ещё неизвестно. Дождитесь получения метаданных.",
@@ -391,13 +394,13 @@ def _playback_error(
             "Выбранная колонка стереопары недоступна. Подключите её перед запуском.",
             details,
         )
-    if coord.track is None:
+    if coord.track is None or not coord.track.playing_known:
         return StereoPlaybackError(
             "stereo_member_unknown",
             "Дождитесь получения метаданных выбранной колонки стереопары.",
             details,
         )
-    if pair_target and (coord.track.playing or coord.track.buffering):
+    if pair_target and not replacing and (coord.track.playing or coord.track.buffering):
         return StereoPlaybackError(
             "stereo_member_busy",
             "В стереопаре уже воспроизводится или загружается музыка. Сначала приостановите её.",
@@ -428,6 +431,22 @@ def _playback_error(
             details,
         )
     return None
+
+
+def replaceable_track_id(coord: SboomCoordinator, pair_id: str) -> str | None:
+    """Only a synchronized, confirmed track can be explicitly paused and replaced."""
+    info = resolve_stereo(coord)
+    if _playback_error(coord, info, pair_target=True, pair_id=pair_id, replacing=True):
+        return None
+    partner = info.partner
+    if (not partner or coord.device_state.multiroom_mode != "MASTER"
+            or partner.device_state.multiroom_mode != "SLAVE"):
+        return None
+    tracks = (coord.track, partner.track)
+    if not all(t and t.playing and not t.buffering for t in tracks):
+        return None
+    track_id = _text(coord.track.track_id)
+    return track_id if track_id and track_id == partner.track.track_id else None
 
 
 def pair_start_error(coord: SboomCoordinator) -> StereoPlaybackError | None:
@@ -500,9 +519,45 @@ def stereo_pause(coord: SboomCoordinator, pair_id: str) -> Iterator[None]:
         yield
 
 
+async def _pause_for_replacement(
+    coord: SboomCoordinator, info: StereoPairInfo, pair_id: str, expected_track: str
+) -> None:
+    """Pause only the known master. Never infer a successful pause from a local patch."""
+    def check() -> None:
+        verify_selection(coord, info)
+        if not expected_track or replaceable_track_id(coord, pair_id) != expected_track:
+            raise StereoPlaybackError(
+                "stereo_track_changed", "Воспроизведение изменилось. Выберите трек ещё раз.", {}
+            )
+
+    check()
+    async with asyncio.timeout(6):
+        with validate_before_send(check):
+            await coord.client.media_pause()
+        for attempt in range(5):
+            verify_selection(coord, info)
+            if attempt:
+                await asyncio.sleep(0.35)
+            reports = await asyncio.gather(
+                coord.async_read_playback(), info.partner.async_read_playback(), return_exceptions=True
+            )
+            verify_selection(coord, info)
+            for report in reports:
+                if isinstance(report, BaseException):
+                    raise report
+            if any(t and t.track_id != expected_track for t in reports):
+                break
+            if all(t and t.playing_known and not t.playing and not t.buffering for t in reports):
+                return
+    raise StereoPlaybackError(
+        "stereo_pause_unconfirmed",
+        "Нет подтверждения паузы от обеих колонок. Новый трек не запущен.", {},
+    )
+
+
 @asynccontextmanager
 async def async_stereo_playback(
-    coord: SboomCoordinator, *, pair_id: str | None = None
+    coord: SboomCoordinator, *, pair_id: str | None = None, replace_track_id: str | None = None,
 ) -> AsyncIterator[None]:
     """Serialize paired native commands and reserve successful starts until metadata arrives."""
     info = resolve_stereo(coord)
@@ -512,9 +567,17 @@ async def async_stereo_playback(
         error = _playback_error(coord, current, pair_target=pair_id is not None, pair_id=pair_id)
         if error:
             raise error
+        if replace_track_id is not None and any(
+            not c or not c.track or c.track.track_id != replace_track_id
+            for c in (coord, current.partner)
+        ):
+            raise StereoPlaybackError("stereo_track_changed", "Текущий трек изменился.", {})
 
-    if pair_id is not None:
-        error = _playback_error(coord, info, pair_target=True, pair_id=pair_id)
+    if replace_track_id is not None:
+        if not pair_id or not replace_track_id or replaceable_track_id(coord, pair_id) != replace_track_id:
+            raise StereoPlaybackError("stereo_track_changed", "Текущий трек или состав пары изменился.", {})
+    else:
+        error = _playback_error(coord, info, pair_target=pair_id is not None, pair_id=pair_id)
         if error:
             raise error
     if info.status == "unpaired":
@@ -522,18 +585,23 @@ async def async_stereo_playback(
             yield
         return
     if info.pair_key is None:
-        error = _playback_error(coord, info)
-        if error:
-            raise error
-        return
+        raise StereoPlaybackError("stereo_pair_conflict", "Пара не подтверждена.", {})
     playback = coord.hass.data.setdefault(_PLAYBACK_DATA, {}).setdefault(
         info.pair_key, _PairPlayback()
     )
+    if playback.replacing or (replace_track_id is not None and playback.lock.locked()):
+        raise StereoPlaybackError("stereo_partner_reserved", "Уже выполняется смена музыки.", {})
     async with playback.lock:
-        check()
-        # A failed/cancelled call creates no reservation and cannot undo an earlier ACK.
-        with validate_before_send(check):
-            yield
-        playback.owner = coord.entry.entry_id
-        playback.pair_target = pair_id is not None
-        playback.reserved_until = monotonic() + _RESERVATION_SECONDS
+        playback.replacing = replace_track_id is not None
+        try:
+            if pair_id and replace_track_id is not None:
+                await _pause_for_replacement(coord, info, pair_id, replace_track_id)
+            check()
+            # A failed/cancelled call creates no reservation and cannot undo an earlier ACK.
+            with validate_before_send(check):
+                yield
+            playback.owner = coord.entry.entry_id
+            playback.pair_target = pair_id is not None
+            playback.reserved_until = monotonic() + _RESERVATION_SECONDS
+        finally:
+            playback.replacing = False

@@ -179,6 +179,7 @@ def _state_payload(
             "track": _serialize_track(source.track, source.current_cover()) if source else None,
             "stereo": {
                 **coordinator.attributes(),
+                **coordinator.control_state(),
                 "source_entry_id": source.entry.entry_id if source else None,
             },
         }
@@ -439,6 +440,7 @@ async def ws_release(
 @websocket_api.websocket_command(
     {
         vol.Required("type"): "sboom/play",
+        vol.Optional("replace_track_id"): str,
         vol.Exclusive("deeplink", "target"): str,
         vol.Exclusive("url", "target"): str,
         # content_id — НЕ "id": ключ "id" зарезервирован WS-протоколом HA
@@ -468,6 +470,9 @@ async def ws_play(
         return
 
     deeplink: str | None = msg.get("deeplink")
+    if "replace_track_id" in msg and (not isinstance(target, StereoTarget) or not msg["replace_track_id"]):
+        connection.send_error(msg["id"], "invalid_args", "Замена доступна только для стереопары.")
+        return
     if deeplink is not None and not _is_valid_deeplink(deeplink):
         connection.send_error(
             msg["id"], "invalid_args", "invalid deeplink"
@@ -504,7 +509,9 @@ async def ws_play(
 
     try:
         if isinstance(target, StereoTarget):
-            response = await target.command_route().async_play_deeplink(deeplink, pair_id=target.pair_id)
+            response = await target.command_route().async_play_deeplink(
+                deeplink, pair_id=target.pair_id, replace_track_id=msg.get("replace_track_id"),
+            )
         else:
             response = await target.async_play_deeplink(deeplink)
     except TimeoutError:
@@ -588,6 +595,7 @@ async def ws_track_meta(
 @websocket_api.websocket_command(
     {
         vol.Required("type"): "sboom/command",
+        vol.Optional("channel"): vol.In(("left", "right")),
         vol.Required("action"): vol.In(sorted(COMMAND_SPECS)),
         vol.Optional("value"): vol.Any(int, float, bool, str),
         vol.Optional("pair_id"): str,
@@ -611,7 +619,11 @@ async def ws_command(
         return
 
     try:
-        if isinstance(target, StereoTarget):
+        if "channel" in msg:
+            if not isinstance(target, StereoTarget) or msg["action"] != "volume":
+                raise ValueError("Канал используется только для громкости стереопары.")
+            await target.set_channel_volume(msg["channel"], msg.get("value"))
+        elif isinstance(target, StereoTarget):
             if msg["action"] not in ("play", "pause"):
                 raise ValueError("Для этой команды выберите отдельную колонку.")
             await target.command_route().async_execute(msg["action"], pair_id=target.pair_id)

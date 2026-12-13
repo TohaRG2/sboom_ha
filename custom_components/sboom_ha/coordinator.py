@@ -544,10 +544,12 @@ class SboomCoordinator(DataUpdateCoordinator[dict[str, Any]]):
     # ─────────────────────── единый командный слой ───────────────────────
 
     @asynccontextmanager
-    async def _playback_attempt(self, pair_id: str | None) -> AsyncIterator[None]:
+    async def _playback_attempt(
+        self, pair_id: str | None, replace_track_id: str | None = None
+    ) -> AsyncIterator[None]:
         """Record only a bounded outcome, never the requested content."""
         try:
-            async with async_stereo_playback(self, pair_id=pair_id):
+            async with async_stereo_playback(self, pair_id=pair_id, replace_track_id=replace_track_id):
                 yield
         except StereoPlaybackError:
             self.last_stereo_attempt = "guarded"
@@ -594,11 +596,24 @@ class SboomCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             await self.async_request_refresh()
 
 
-    async def async_play_deeplink(self, deeplink: str, *, pair_id: str | None = None) -> bool:
+    async def async_read_playback(self) -> TrackInfo | None:
+        """Immediately poll native metadata without treating an optimistic pause as a reply."""
+        async with self._poll_lock:
+            generation = self._mutations
+            track = await self.client.get_metadata()
+            if self._mutations != generation:
+                return None
+            self.track = self._stamp_track(track)
+            self.async_update_listeners()
+            return self.track
+
+    async def async_play_deeplink(
+        self, deeplink: str, *, pair_id: str | None = None, replace_track_id: str | None = None
+    ) -> bool:
         """Запустить новый контент, не разделяя уже играющую стереопару."""
         if self._transport_paused:
             raise RuntimeError("speaker unavailable")
-        async with self._playback_attempt(pair_id):
+        async with self._playback_attempt(pair_id, replace_track_id):
             accepted = await send_play_deeplink(self.client, deeplink)
             if not accepted:
                 raise PlaybackRejectedError("Колонка отклонила запуск воспроизведения")

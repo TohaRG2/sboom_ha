@@ -212,6 +212,133 @@ async def test_pair_reservation_protects_the_physical_master_too(live, monkeypat
     native.assert_awaited_once()
 
 
+@pytest.mark.parametrize("failure", [None, "different", "missing", "changed", "cancel", "stale", "partial"])
+async def test_explicit_replacement_waits_for_matching_pause_on_both_sides(live, monkeypatch, failure):
+    hass, left, right, _ = live
+    for member in (left, right):
+        member.track = make_track(playing=True, track_id="123")
+        member.client.media_pause = AsyncMock()
+        member.client.get_metadata = AsyncMock(return_value=make_track(playing=False, track_id="123"))
+    native = AsyncMock(return_value=True)
+    monkeypatch.setattr(coordinator, "send_play_deeplink", native)
+    client = connection()
+    ws.ws_state(hass, client, {"id": 6, "pair_id": PAIR_ID})
+    stereo = client.send_result.call_args.args[1]["stereo"]
+    assert stereo["replace_track_id"] == "123"
+    assert stereo["stereo_playback_blocked"]
+    if failure == "different":
+        left.client.get_metadata.return_value.track_id = "456"
+    if failure == "missing":
+        left.client.get_metadata.return_value = None
+    if failure == "partial":
+        left.client.get_metadata.return_value = _parsers.parse_track(
+            b'{"artists":[],"trackId":"123","duration":180}'
+        )
+    if failure == "changed":
+        right.client.media_pause.side_effect = lambda: setattr(left.device_state, "stereo_pair_device", "")
+    if failure == "cancel":
+        left.client.get_metadata.side_effect = asyncio.CancelledError
+    if failure == "stale":
+        left.track.track_id = right.track.track_id = "789"
+
+    msg = {"id": 7, "pair_id": PAIR_ID, "deeplink": URL, "replace_track_id": "123"}
+    if failure == "cancel":
+        with pytest.raises(asyncio.CancelledError):
+            await ws.ws_play(hass, client, msg)
+    else:
+        await ws.ws_play(hass, client, msg)
+    left.client.media_pause.assert_not_awaited()
+    assert right.client.media_pause.await_count == int(failure != "stale")
+    if failure:
+        native.assert_not_awaited()
+    else:
+        for member in (left, right):
+            member.client.get_metadata.assert_awaited_once()
+        native.assert_awaited_once_with(right.client, URL)
+        await ws.ws_play(hass, client, msg)
+        assert right.client.media_pause.await_count == native.await_count == 1
+
+
+@pytest.mark.parametrize("field", [b"", b',"playing":null', b',"playing":""', b',"playing":0'])
+async def test_track_without_boolean_playing_is_not_a_confirmed_pause(live, monkeypatch, field):
+    hass, left, _, _ = live
+    left.track = _parsers.parse_track(b'{"artists":[],"trackId":"123","duration":180' + field + b'}')
+    assert left.track
+    native = AsyncMock(return_value=True)
+    monkeypatch.setattr(coordinator, "send_play_deeplink", native)
+    client = connection()
+    await ws.ws_play(hass, client, {"id": 5, "pair_id": PAIR_ID, "deeplink": URL})
+    native.assert_not_awaited()
+    assert client.send_error.call_args.args[1] == "stereo_partner_unknown"
+
+
+async def test_pair_volume_requires_an_explicit_current_channel(live):
+    hass, left, right, _ = live
+    for member in (left, right):
+        member.client.set_volume = AsyncMock()
+    client = connection()
+    ws.ws_state(hass, client, {"id": 6, "pair_id": PAIR_ID})
+    assert set(client.send_result.call_args.args[1]["stereo"]["channel_volumes"]) == {"left", "right"}
+    msg = {"id": 7, "pair_id": PAIR_ID, "action": "volume", "value": 21}
+    for channel in (None, "unknown"):
+        await ws.ws_command(hass, client, {**msg, "channel": channel})
+        client.send_error.assert_called()
+    await ws.ws_command(hass, client, {**msg, "channel": "left"})
+    left.client.set_volume.assert_awaited_once_with(21)
+    right.client.set_volume.assert_not_awaited()
+    left.device_state.stereo_pair_device = ""
+    await ws.ws_command(hass, client, {**msg, "channel": "right"})
+    right.client.set_volume.assert_not_awaited()
+
+
+async def test_replacement_does_not_queue_another_start_after_rejection(live, monkeypatch):
+    hass, left, right, _ = live
+    sending, release = asyncio.Event(), asyncio.Event()
+    async def reject(client, url):
+        sending.set()
+        await release.wait()
+        return False
+
+    for member in (left, right):
+        member.track = make_track(playing=True, track_id="123")
+        member.client.media_pause = AsyncMock()
+        member.client.get_metadata = AsyncMock(return_value=make_track(playing=False, track_id="123"))
+    native = AsyncMock(side_effect=reject)
+    monkeypatch.setattr(coordinator, "send_play_deeplink", native)
+    command = {"id": 8, "pair_id": PAIR_ID, "deeplink": URL, "replace_track_id": "123"}
+    first = asyncio.create_task(ws.ws_play(hass, connection(), command))
+    await asyncio.wait_for(sending.wait(), 1)
+    second = asyncio.create_task(left.async_play_deeplink(URL))
+    await asyncio.sleep(0)
+    release.set()
+    await first
+    with pytest.raises(HomeAssistantError):
+        await second
+    native.assert_awaited_once()
+
+
+async def test_push_during_pause_check_retries_read_only(live, monkeypatch):
+    hass, left, right, _ = live
+    for member in (left, right):
+        member.track = make_track(playing=True, track_id="123")
+        member.client.media_pause = AsyncMock()
+        member.client.get_metadata = AsyncMock(return_value=make_track(playing=False, track_id="123"))
+    async def push_then_reply():
+        if left.client.get_metadata.await_count == 1:
+            left.apply_optimistic_track(playing=False)
+        return make_track(playing=False, track_id="123")
+
+    left.client.get_metadata.side_effect = push_then_reply
+    native = AsyncMock(return_value=True)
+    monkeypatch.setattr(coordinator, "send_play_deeplink", native)
+    await ws.ws_play(hass, connection(), {
+        "id": 8, "pair_id": PAIR_ID, "deeplink": URL, "replace_track_id": "123",
+    })
+    assert left.client.get_metadata.await_count == 2
+    right.client.media_pause.assert_awaited_once()
+    native.assert_awaited_once()
+
+
 async def test_history_selects_fresh_source_and_never_implicitly_clears(live, monkeypatch):
     hass, left, right, _ = live
     client = connection()

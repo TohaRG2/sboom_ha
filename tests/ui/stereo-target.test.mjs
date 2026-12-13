@@ -288,3 +288,37 @@ test("A change of metadata source invalidates the queue and played history for t
   await history._load();
   assert.equal(history._items.length, 0);
 });
+
+test("A pair selects music without changing device, then confirms pause and replacement", async () => {
+  const api = load();
+  const active = { ...stereo, stereo_playback_blocked: true, replace_track_id: "77" };
+  const browse = Object.assign(api.view("browse"), { pairId: id, stereo: active, currentTrackId: "77" });
+  await browse._playTrack({ title: "Новый трек", id: "88" });
+  assert.equal(api.calls.length, 0);
+  assert.match(flatten(browse._renderReplacement()), /Пауза и запуск/);
+  await browse._confirmReplacement();
+  await browse._confirmReplacement();
+  assert.equal(api.calls.length, 1);
+  assert.equal(api.calls[0].pair_id, id);
+  assert.equal(api.calls[0].replace_track_id, "77");
+  assert.equal(api.calls[0].content_id, "88");
+  assert.equal("entry_id" in api.calls[0], false);
+  browse._onHistoryPlay({ detail: { title: "Другой", id: "99", kind: "track" } });
+  assert.match(flatten(browse._renderReplacement()), /Другой/);
+  browse.stereo = { ...active, replace_track_id: "100" };
+  await browse._confirmReplacement();
+  assert.equal(api.calls.length, 1);
+});
+
+test("Pair volume stays in the selected pair and explicitly identifies left or right", async () => {
+  const api = load();
+  const controls = Object.assign(api.view("controls"), { pairId: id, state: {
+    ...state, stereo: { ...stereo, channel_volumes: { left: 18, right: 27 } },
+  } });
+  assert.match(flatten(controls.render()), /Громкость левой/);
+  assert.match(flatten(controls.render()), /Громкость правой/);
+  await controls._command("volume", 25, "right");
+  await controls._command("volume", 30, "unknown");
+  await controls._command("volume", 91);
+  assert.deepEqual(api.calls, [{ type: "sboom/command", action: "volume", value: 25, channel: "right", pair_id: id }]);
+});
