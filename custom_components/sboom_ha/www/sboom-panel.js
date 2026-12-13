@@ -78,21 +78,9 @@ class SboomPanel extends SboomFeedBase {
     return this.panel?.config?.version || this._state?.version || "";
   }
 
-  _togglePicker(e) {
-    e?.stopPropagation();
-    this._picker = !this._picker;
-    if (this._picker) {
-      const close = () => {
-        this._picker = false;
-        window.removeEventListener("click", close);
-      };
-      setTimeout(() => window.addEventListener("click", close), 0);
-    }
-  }
-
   // при переключении колонки закрываем дропдаун; сброс glow — в хуке базы
   _selectDevice(entryId, pairId) {
-    this._picker = false;
+    this._closePicker();
     super._selectDevice(entryId, pairId);
   }
 
@@ -178,6 +166,9 @@ class SboomPanel extends SboomFeedBase {
         /* ── Immersive player card: обложка-фон + фрост-стекло снизу ── */
         .player {
           position: relative;
+          box-sizing: border-box;
+          width: 100%;
+          padding-top: 72px;
           border-radius: var(--sb-radius);
           overflow: hidden;
           aspect-ratio: 1 / 1; /* ближе к квадрату */
@@ -185,9 +176,14 @@ class SboomPanel extends SboomFeedBase {
           display: flex;
           isolation: isolate;
           box-shadow:
-            0 26px 64px -24px rgba(0, 0, 0, 0.65),
+            0 12px 30px -18px rgba(0, 0, 0, 0.48),
             inset 0 0 0 1px rgba(255, 255, 255, 0.06);
         }
+        .player.pair { min-height: 340px; }
+        .player.pair .glass {
+          background: linear-gradient(to top, rgba(8,8,12,.8), rgba(8,8,12,.55));
+        }
+        .player.pair sboom-controls { max-height: none; overflow: visible; }
         .art {
           position: absolute;
           inset: 0;
@@ -237,12 +233,14 @@ class SboomPanel extends SboomFeedBase {
           gap: 9px;
           max-width: 100%;
           border: none;
-          background: rgba(0, 0, 0, 0.3);
+          min-height: var(--sb-head-height, 44px);
+          background: var(--sb-frost, rgba(12, 15, 21, .62));
+          box-shadow: var(--sb-frost-edge);
           backdrop-filter: blur(8px);
           color: #fff;
           font: inherit;
           font-weight: 600;
-          font-size: 14px;
+          font-size: 13px;
           padding: 7px 12px;
           border-radius: 999px;
           cursor: default;
@@ -251,7 +249,7 @@ class SboomPanel extends SboomFeedBase {
           cursor: pointer;
         }
         .brand.switch:hover {
-          background: rgba(0, 0, 0, 0.46);
+          background: rgba(12, 15, 21, .78);
         }
         .brand:focus-visible {
           outline: 2px solid #fff;
@@ -263,8 +261,13 @@ class SboomPanel extends SboomFeedBase {
           text-overflow: ellipsis;
         }
         .brand .chev {
-          opacity: 0.7;
-          font-size: 10px;
+          flex: none;
+          width: 18px;
+          height: 18px;
+          opacity: .88;
+        }
+        .brand[aria-expanded="true"] .chev {
+          transform: rotate(180deg);
         }
         .dot {
           width: 8px;
@@ -282,7 +285,8 @@ class SboomPanel extends SboomFeedBase {
           position: absolute;
           top: calc(100% + 6px);
           left: 0;
-          width: min(260px, 82vw);
+          box-sizing: border-box;
+          width: min(268px, 82vw);
           max-height: 220px;
           overflow-y: auto;
           overflow-wrap: anywhere;
@@ -304,15 +308,24 @@ class SboomPanel extends SboomFeedBase {
           color: #f0f1f5;
           font: inherit;
           font-size: 13px;
+          min-height: 40px;
           text-align: left;
           padding: 9px 10px;
           border-radius: 9px;
           cursor: pointer;
         }
+        .menu button[aria-checked="false"] .dot {
+          background: rgba(255,255,255,.32);
+          box-shadow: none;
+        }
+        .menu button:focus-visible {
+          outline: 2px solid #fff;
+          outline-offset: -2px;
+        }
         .menu button:hover {
           background: rgba(255,255,255,.1);
         }
-        .menu button[aria-current="true"] {
+        .menu button[aria-checked="true"] {
           background: rgba(255,255,255,.15);
           font-weight: 600;
         }
@@ -339,7 +352,7 @@ class SboomPanel extends SboomFeedBase {
             to top,
             rgba(8, 8, 12, 0.78) 0%,
             rgba(8, 8, 12, 0.5) 60%,
-            rgba(8, 8, 12, 0.22) 100%
+            rgba(8, 8, 12, 0.48) 100%
           );
           backdrop-filter: blur(18px) saturate(1.6);
           -webkit-backdrop-filter: blur(18px) saturate(1.6);
@@ -348,7 +361,7 @@ class SboomPanel extends SboomFeedBase {
         /* простой: «схлопываем» — прячем контролы+громкость, оставляем
            метаданные и прогресс; высота падает до минимума + лёгкая (не
            сильная) прозрачность */
-        .player.idle .glass {
+        .player.idle:not(:focus-within) .glass {
           padding-bottom: 14px;
           opacity: 0.82;
         }
@@ -373,7 +386,7 @@ class SboomPanel extends SboomFeedBase {
             margin-top 0.45s ease;
         }
         /* idle: контролы+громкость схлопываются в ноль */
-        .player.idle sboom-controls {
+        .player.idle:not(:focus-within) sboom-controls {
           max-height: 0;
           opacity: 0;
           margin-top: 0;
@@ -388,9 +401,13 @@ class SboomPanel extends SboomFeedBase {
         }
         sboom-bluetooth {
           display: block;
-          margin-top: 16px;
+          margin-top: 4px;
+          border-top: 1px solid var(--sb-line);
         }
 
+        @media (prefers-reduced-motion: reduce) {
+          :host, .glass, sboom-controls { transition: none; }
+        }
         @media (max-width: 820px) {
           .wrap {
             grid-template-columns: 1fr;
@@ -401,7 +418,7 @@ class SboomPanel extends SboomFeedBase {
             position: static;
           }
           .player {
-            min-height: 0;
+            min-height: 370px;
           }
           .glass {
             padding: 24px 18px 18px;
@@ -428,7 +445,7 @@ class SboomPanel extends SboomFeedBase {
           ${this._error ? html`<div class="error">${this._error}</div>` : ""}
 
           <div
-            class="player ${this._idle ? "idle" : ""}"
+            class="player ${this._pairId ? "pair" : this._idle ? "idle" : ""}"
             @pointermove=${this._wake}
             @pointerdown=${this._wake}
             @touchstart=${this._wake}
@@ -439,7 +456,7 @@ class SboomPanel extends SboomFeedBase {
             <div class="veil"></div>
 
             <div class="head">
-              <div class="picker">
+              <div class="picker" @keydown=${this._onPickerKey}>
                 <button
                   class="brand ${multi ? "switch" : ""}"
                   aria-haspopup=${multi ? "menu" : nothing}
@@ -447,15 +464,16 @@ class SboomPanel extends SboomFeedBase {
                   @click=${multi ? this._togglePicker : nothing}
                 >
                   <span class="dot ${connected ? "" : "off"}"></span>
-                  <span class="nm">${this._deviceName}</span>
-                  ${multi ? html`<span class="chev">▾</span>` : ""}
+                  <span class="nm" title=${this._deviceName}>${this._deviceName}</span>
+                  ${multi ? html`<svg class="chev" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor"
+                    stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="m6 9 6 6 6-6"/></svg>` : ""}
                 </button>
                 ${this._picker && multi
-                  ? html`<div class="menu" role="menu">
+                  ? html`<div class="menu" role="menu" aria-label="Выбор устройства">
                       ${targets.map(
                         (d) => html`<button
                           role="menuitemradio"
-                          aria-current=${(d.pair_id ? d.pair_id === this._pairId : d.entry_id === this._entryId)
+                          aria-checked=${(d.pair_id ? d.pair_id === this._pairId : d.entry_id === this._entryId)
                             ? "true"
                             : "false"}
                           @click=${() => this._selectDevice(d.entry_id, d.pair_id)}

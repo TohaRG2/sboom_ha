@@ -139,13 +139,15 @@ async def test_group_commands_and_queue(live):
     left.client.media_pause = AsyncMock()
     right.client.media_pause = AsyncMock()
     right.client.get_queue = AsyncMock(return_value=[])
+    right.client.set_volume = AsyncMock()
     await ws.ws_command(hass, client, {"id": 1, "action": "pause", "pair_id": PAIR_ID})
     right.client.media_pause.assert_awaited_once()
     left.client.media_pause.assert_not_awaited()
     await ws.ws_queue(hass, client, {"id": 2, "pair_id": PAIR_ID})
     right.client.get_queue.assert_awaited_once()
     await ws.ws_command(hass, client, {"id": 3, "action": "volume", "value": 20, "pair_id": PAIR_ID})
-    assert client.send_error.call_args.args[1] == "invalid_args"
+    right.client.set_volume.assert_awaited_once_with(20)
+    assert client.send_result.call_args.args[0] == 3
 
 
 async def test_service_deduplicates_before_order_dependent_routing(live, monkeypatch):
@@ -212,14 +214,13 @@ async def test_pair_reservation_protects_the_physical_master_too(live, monkeypat
     native.assert_awaited_once()
 
 
-@pytest.mark.parametrize("failure", [None, "different", "missing", "changed", "cancel", "stale", "partial"])
-async def test_explicit_replacement_waits_for_matching_pause_on_both_sides(live, monkeypatch, failure):
+@pytest.mark.parametrize("failure", [None, "different", "missing", "stale", "busy", "rejected"])
+async def test_explicit_replacement_is_single_direct_master_command(live, monkeypatch, failure):
     hass, left, right, _ = live
     for member in (left, right):
         member.track = make_track(playing=True, track_id="123")
         member.client.media_pause = AsyncMock()
-        member.client.get_metadata = AsyncMock(return_value=make_track(playing=False, track_id="123"))
-    native = AsyncMock(return_value=True)
+    native = AsyncMock(return_value=failure != "rejected")
     monkeypatch.setattr(coordinator, "send_play_deeplink", native)
     client = connection()
     ws.ws_state(hass, client, {"id": 6, "pair_id": PAIR_ID})
@@ -227,36 +228,77 @@ async def test_explicit_replacement_waits_for_matching_pause_on_both_sides(live,
     assert stereo["replace_track_id"] == "123"
     assert stereo["stereo_playback_blocked"]
     if failure == "different":
-        left.client.get_metadata.return_value.track_id = "456"
+        left.track.track_id = "456"
     if failure == "missing":
-        left.client.get_metadata.return_value = None
-    if failure == "partial":
-        left.client.get_metadata.return_value = _parsers.parse_track(
-            b'{"artists":[],"trackId":"123","duration":180}'
-        )
-    if failure == "changed":
-        right.client.media_pause.side_effect = lambda: setattr(left.device_state, "stereo_pair_device", "")
-    if failure == "cancel":
-        left.client.get_metadata.side_effect = asyncio.CancelledError
+        left.track = None
     if failure == "stale":
         left.track.track_id = right.track.track_id = "789"
-
+    if failure == "busy":
+        right.track.buffering = True
     msg = {"id": 7, "pair_id": PAIR_ID, "deeplink": URL, "replace_track_id": "123"}
-    if failure == "cancel":
-        with pytest.raises(asyncio.CancelledError):
-            await ws.ws_play(hass, client, msg)
-    else:
+    await ws.ws_play(hass, client, msg)
+    for member in (left, right):
+        member.client.media_pause.assert_not_awaited()
+    if not failure:
         await ws.ws_play(hass, client, msg)
-    left.client.media_pause.assert_not_awaited()
-    assert right.client.media_pause.await_count == int(failure != "stale")
-    if failure:
-        native.assert_not_awaited()
-    else:
-        for member in (left, right):
-            member.client.get_metadata.assert_awaited_once()
         native.assert_awaited_once_with(right.client, URL)
-        await ws.ws_play(hass, client, msg)
-        assert right.client.media_pause.await_count == native.await_count == 1
+    elif failure == "rejected":
+        native.assert_awaited_once_with(right.client, URL)
+        assert client.send_error.call_args.args[1] == "command_rejected"
+    else:
+        native.assert_not_awaited()
+
+
+async def test_explicit_pair_service_replaces_only_the_named_playing_pair(live, monkeypatch):
+    hass, left, right, _ = live
+    registry = dr.async_get(hass)
+    registry.register(SimpleNamespace(id="P", identifiers={("sber_stereo_pair", PAIR_ID)}))
+    for member in (left, right):
+        member.track = make_track(playing=True, track_id="1001")
+        member.client.media_pause = AsyncMock()
+    native = AsyncMock(return_value=True)
+    monkeypatch.setattr(coordinator, "send_play_deeplink", native)
+    with pytest.raises(HomeAssistantError):
+        await services._handle_play_music(hass, ServiceCall(data={"url": URL}))
+    native.assert_not_awaited()
+    await services._handle_play_music(hass, ServiceCall(data={"url": URL, "device_id": ["P"]}))
+    native.assert_awaited_once_with(right.client, URL)
+    for member in (left, right):
+        member.client.media_pause.assert_not_awaited()
+
+
+@pytest.mark.parametrize("playing", [True, False])
+async def test_pair_service_does_not_replace_changed_playback_during_search(live, monkeypatch, playing):
+    hass, left, right, _ = live
+    dr.async_get(hass).register(SimpleNamespace(id="P", identifiers={("sber_stereo_pair", PAIR_ID)}))
+    for member in (left, right):
+        member.track = make_track(playing=True, track_id="1001")
+
+    async def lookup(hass, data):
+        for member in (left, right):
+            member.track = make_track(playing=playing, track_id="1002" if playing else "1001")
+        return URL
+
+    native = AsyncMock(return_value=True)
+    monkeypatch.setattr(coordinator, "send_play_deeplink", native)
+    monkeypatch.setattr(services, "_resolve_deeplink", lookup)
+    with pytest.raises(HomeAssistantError):
+        await services._handle_play_music(hass, ServiceCall(data={"query": "music", "device_id": "P"}))
+    native.assert_not_awaited()
+
+
+@pytest.mark.parametrize("action,method", [("prev", "media_prev"), ("next", "media_next")])
+async def test_pair_transport_only_addresses_master(live, action, method):
+    hass, left, right, entities = live
+    for member in (left, right):
+        member.track = make_track(playing=True, track_id="1001")
+        setattr(member.client, method, AsyncMock())
+    await ws.ws_command(hass, connection(), {"id": 4, "pair_id": PAIR_ID, "action": action})
+    getattr(right.client, method).assert_awaited_once()
+    entity = entities[-1]
+    await (entity.async_media_next_track() if action == "next" else entity.async_media_previous_track())
+    assert getattr(right.client, method).await_count == 2
+    getattr(left.client, method).assert_not_awaited()
 
 
 @pytest.mark.parametrize("field", [b"", b',"playing":null', b',"playing":""', b',"playing":0'])
@@ -272,13 +314,31 @@ async def test_track_without_boolean_playing_is_not_a_confirmed_pause(live, monk
     assert client.send_error.call_args.args[1] == "stereo_partner_unknown"
 
 
-async def test_pair_volume_requires_an_explicit_current_channel(live):
+async def test_shared_volume_follows_master_without_averaging_delayed_slave(live):
+    hass, left, right, entities = live
+    left.state.volume_percent = 50
+    right.state.volume_percent = 48
+    for member in (left, right):
+        member.client.set_volume = AsyncMock()
+    player = entities[-1]
+    assert player.volume_level == 0.48
+    await player.async_set_volume_level(0.29)
+    right.client.set_volume.assert_awaited_once_with(29)
+    left.client.set_volume.assert_not_awaited()
+    assert player.volume_level == 0.29
+    left.device_state.multiroom_mode, right.device_state.multiroom_mode = "MASTER", "SLAVE"
+    await ws.ws_command(hass, connection(), {"id": 3, "action": "volume", "pair_id": PAIR_ID, "value": 33})
+    left.client.set_volume.assert_awaited_once_with(33)
+    assert player.volume_level == 0.33
+
+
+async def test_legacy_pair_volume_messages_require_an_explicit_current_channel(live):
     hass, left, right, _ = live
     for member in (left, right):
         member.client.set_volume = AsyncMock()
     client = connection()
     ws.ws_state(hass, client, {"id": 6, "pair_id": PAIR_ID})
-    assert set(client.send_result.call_args.args[1]["stereo"]["channel_volumes"]) == {"left", "right"}
+    assert client.send_result.call_args.args[1]["state"]["volume_percent"] == right.state.volume_percent
     msg = {"id": 7, "pair_id": PAIR_ID, "action": "volume", "value": 21}
     for channel in (None, "unknown"):
         await ws.ws_command(hass, client, {**msg, "channel": channel})
@@ -317,26 +377,19 @@ async def test_replacement_does_not_queue_another_start_after_rejection(live, mo
     native.assert_awaited_once()
 
 
-async def test_push_during_pause_check_retries_read_only(live, monkeypatch):
-    hass, left, right, _ = live
+async def test_track_changes_at_socket_lock_cancel_replacement(live):
+    _, left, right, _ = live
     for member in (left, right):
         member.track = make_track(playing=True, track_id="123")
-        member.client.media_pause = AsyncMock()
-        member.client.get_metadata = AsyncMock(return_value=make_track(playing=False, track_id="123"))
-    async def push_then_reply():
-        if left.client.get_metadata.await_count == 1:
-            left.apply_optimistic_track(playing=False)
-        return make_track(playing=False, track_id="123")
-
-    left.client.get_metadata.side_effect = push_then_reply
-    native = AsyncMock(return_value=True)
-    monkeypatch.setattr(coordinator, "send_play_deeplink", native)
-    await ws.ws_play(hass, connection(), {
-        "id": 8, "pair_id": PAIR_ID, "deeplink": URL, "replace_track_id": "123",
-    })
-    assert left.client.get_metadata.await_count == 2
-    right.client.media_pause.assert_awaited_once()
-    native.assert_awaited_once()
+    right.client._ws = SimpleNamespace(send=AsyncMock())
+    right.client.pin_access_token = "test"
+    async with right.client._lock:
+        task = asyncio.create_task(right.async_play_deeplink(URL, pair_id=PAIR_ID, replace_track_id="123"))
+        await asyncio.sleep(0)
+        left.track.track_id = right.track.track_id = "456"
+    with pytest.raises(HomeAssistantError):
+        await asyncio.wait_for(task, 0.4)
+    right.client._ws.send.assert_not_awaited()
 
 
 async def test_history_selects_fresh_source_and_never_implicitly_clears(live, monkeypatch):
@@ -437,7 +490,7 @@ async def test_device_automation_uses_one_guarded_route_and_no_wildcard_trigger(
         c.client.media_pause = AsyncMock()
     right.track.playing = True
     actions = await device_action.async_get_actions(hass, "P")
-    assert {a["type"] for a in actions} == {"play", "pause"}
+    assert {a["type"] for a in actions} == {"play", "pause", "next", "previous"}
     assert await device_trigger.async_get_triggers(hass, "P") == []
     with pytest.raises(InvalidDeviceAutomationConfig):
         await device_trigger.async_attach_trigger(
@@ -450,7 +503,7 @@ async def test_device_automation_uses_one_guarded_route_and_no_wildcard_trigger(
             )
     with pytest.raises(InvalidDeviceAutomationConfig):
         await device_action.async_call_action_from_config(
-            hass, {"device_id": "P", "type": "next"}, {}, None,
+            hass, {"device_id": "P", "type": "find_remote"}, {}, None,
         )
     left.client.media_play.assert_not_awaited()
     right.client.media_play.assert_not_awaited()

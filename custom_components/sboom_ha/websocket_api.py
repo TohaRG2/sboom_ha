@@ -175,7 +175,7 @@ def _state_payload(
             "pair_id": coordinator.pair_id,
             "connected": all(c.connected for c in coordinator.members),
             "version": hass.data.get(f"{DOMAIN}_version"),
-            "state": None,
+            "state": {"volume_percent": coordinator.volume_percent},
             "track": _serialize_track(source.track, source.current_cover()) if source else None,
             "stereo": {
                 **coordinator.attributes(),
@@ -624,9 +624,13 @@ async def ws_command(
                 raise ValueError("Канал используется только для громкости стереопары.")
             await target.set_channel_volume(msg["channel"], msg.get("value"))
         elif isinstance(target, StereoTarget):
-            if msg["action"] not in ("play", "pause"):
+            if msg["action"] not in ("play", "pause", "volume", "next", "prev", "previous"):
                 raise ValueError("Для этой команды выберите отдельную колонку.")
-            await target.command_route().async_execute(msg["action"], pair_id=target.pair_id)
+            if msg["action"] == "volume" and (
+                type(msg.get("value")) is not int or not 0 <= msg["value"] <= 100
+            ):
+                raise ValueError("Укажите громкость от 0 до 100.")
+            await target.command_route().async_execute(msg["action"], msg.get("value"), pair_id=target.pair_id)
         else:
             await target.async_execute(msg["action"], msg.get("value"))
     except TimeoutError:

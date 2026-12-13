@@ -20,7 +20,7 @@ function load() {
   }
   const template = (strings, ...values) => ({ strings, values });
   const context = vm.createContext({
-    LitElement: Element, html: template, css: template, svg: template, nothing: null, CustomEvent,
+    LitElement: Element, html: template, css: template, svg: template, nothing: null, CustomEvent, choiceStyles: "", disclosureStyles: "",
     customElements: { define: (k, v) => registry.set(k, v), get: (k) => registry.get(k) },
     setTimeout: fn => timers.add(fn) && fn, clearTimeout: fn => timers.delete(fn),
     setInterval: fn => timers.add(fn) && fn, clearInterval: fn => timers.delete(fn),
@@ -289,36 +289,44 @@ test("A change of metadata source invalidates the queue and played history for t
   assert.equal(history._items.length, 0);
 });
 
-test("A pair selects music without changing device, then confirms pause and replacement", async () => {
+test("Pair plays a selection in one click and ignores stale replacement IDs", async () => {
   const api = load();
-  const active = { ...stereo, stereo_playback_blocked: true, replace_track_id: "77" };
+  const active = { ...stereo, shared_volume: true, stereo_playback_blocked: true, replace_track_id: "77" };
   const browse = Object.assign(api.view("browse"), { pairId: id, stereo: active, currentTrackId: "77" });
   await browse._playTrack({ title: "Новый трек", id: "88" });
-  assert.equal(api.calls.length, 0);
-  assert.match(flatten(browse._renderReplacement()), /Пауза и запуск/);
-  await browse._confirmReplacement();
-  await browse._confirmReplacement();
+  await browse._playTrack({ title: "Новый трек", id: "88" });
   assert.equal(api.calls.length, 1);
+  assert.equal(api.calls[0].type, "sboom/play");
   assert.equal(api.calls[0].pair_id, id);
   assert.equal(api.calls[0].replace_track_id, "77");
   assert.equal(api.calls[0].content_id, "88");
   assert.equal("entry_id" in api.calls[0], false);
   browse._onHistoryPlay({ detail: { title: "Другой", id: "99", kind: "track" } });
-  assert.match(flatten(browse._renderReplacement()), /Другой/);
+  assert.equal(api.calls[1].replace_track_id, "77");
   browse.stereo = { ...active, replace_track_id: "100" };
-  await browse._confirmReplacement();
-  assert.equal(api.calls.length, 1);
+  await browse._playTrack({ id: "101" });
+  assert.equal(api.calls.length, 2);
 });
 
-test("Pair volume stays in the selected pair and explicitly identifies left or right", async () => {
+test("Pair shows one shared volume and sends skip only while synchronized", async () => {
   const api = load();
   const controls = Object.assign(api.view("controls"), { pairId: id, state: {
-    ...state, stereo: { ...stereo, channel_volumes: { left: 18, right: 27 } },
+    ...state, state: { volume_percent: 28 }, stereo: { ...stereo, shared_volume: true, replace_track_id: "77" },
   } });
-  assert.match(flatten(controls.render()), /Громкость левой/);
-  assert.match(flatten(controls.render()), /Громкость правой/);
-  await controls._command("volume", 25, "right");
-  await controls._command("volume", 30, "unknown");
-  await controls._command("volume", 91);
-  assert.deepEqual(api.calls, [{ type: "sboom/command", action: "volume", value: 25, channel: "right", pair_id: id }]);
+  const html = flatten(controls.render());
+  assert.equal(html.match(/type="range"/g)?.length, 1);
+  assert.match(html, /Громкость стереопары/);
+  assert.match(html, /Предыдущий трек/);
+  assert.match(html, /Следующий трек/);
+  await controls._command("volume", 25);
+  await controls._command("volume", 102);
+  await controls._command("prev");
+  await controls._command("next");
+  controls.state.stereo.replace_track_id = null;
+  await controls._command("next");
+  assert.deepEqual(api.calls, [
+    { type: "sboom/command", action: "volume", value: 25, pair_id: id },
+    { type: "sboom/command", action: "prev", pair_id: id },
+    { type: "sboom/command", action: "next", pair_id: id },
+  ]);
 });

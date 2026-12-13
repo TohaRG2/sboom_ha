@@ -26,7 +26,7 @@ from ._ha_helpers import get_zvuk_client, iter_coordinators
 from .const import BT_CMD_CONNECT, BT_CMD_DISCONNECT, BT_CMD_REMOVE, DOMAIN, OPT_ENABLE_TV_CONTROLS
 from .coordinator import SboomCoordinator
 from .play_history import async_record_play
-from .stereo import resolve_stereo, verify_selection
+from .stereo import replaceable_track_id, resolve_stereo, verify_selection
 from .stereo_player import StereoTarget, device_entry_ids, pair_identifiers, stereo_registry
 from .zvuk_client import ZvukClient
 
@@ -219,6 +219,16 @@ async def _handle_play_music(hass: HomeAssistant, call: ServiceCall) -> None:
     selected = _coords_from_call(hass, call, allow_pairs=True)
     snapshots = {c.entry.entry_id: resolve_stereo(c) for c in selected}
     targets = _play_targets(selected)
+    # Only an explicitly selected pair may replace its currently synchronized song.
+    # Never infer this intent for broadcasts, L+R, or a single physical speaker.
+    replacement = None
+    ids = call.data.get("device_id")
+    if isinstance(ids, str):
+        ids = [ids]
+    if ids and len(ids) == 1 and len(targets) == 1 and isinstance(targets[0], StereoTarget):
+        pair = targets[0]
+        if pair_identifiers(dr.async_get(hass).async_get(ids[0])) == [pair.pair_id]:
+            replacement = replaceable_track_id(pair.route, pair.pair_id)
     deeplink = await _resolve_deeplink(hass, call.data)
     for member in selected:
         verify_selection(member, snapshots[member.entry.entry_id])
@@ -230,7 +240,9 @@ async def _handle_play_music(hass: HomeAssistant, call: ServiceCall) -> None:
             verify_selection(member, snapshots[member.entry.entry_id])
         try:
             if group:
-                accepted = await coord.async_play_deeplink(deeplink, pair_id=target.pair_id)
+                accepted = await coord.async_play_deeplink(
+                    deeplink, pair_id=target.pair_id, replace_track_id=replacement,
+                )
             else:
                 accepted = await coord.async_play_deeplink(deeplink)
         except (RuntimeError, TimeoutError, ConnectionError, OSError) as exc:

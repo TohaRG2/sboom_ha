@@ -46,7 +46,7 @@ async def async_get_actions(
 ) -> list[dict[str, str]]:
     """Список device-действий для устройства колонки."""
     device = dr.async_get(hass).async_get(device_id)
-    actions = ("play", "pause") if pair_identifiers(device) else ACTION_TYPES
+    actions = ("play", "pause", "next", "previous") if pair_identifiers(device) else ACTION_TYPES
     return [
         {
             CONF_DOMAIN: DOMAIN,
@@ -80,7 +80,7 @@ async def async_call_action_from_config(
     action = config[CONF_TYPE]
     device = dr.async_get(hass).async_get(config[CONF_DEVICE_ID])
     if ids := pair_identifiers(device):
-        if len(ids) != 1 or action not in ("play", "pause"):
+        if len(ids) != 1 or action not in ("play", "pause", "next", "previous"):
             raise InvalidDeviceAutomationConfig("Для этой команды выберите отдельную колонку.")
         target = stereo_registry(hass).resolve_target(ids[0])
         if not target:

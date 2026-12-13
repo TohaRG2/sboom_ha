@@ -434,7 +434,7 @@ def _playback_error(
 
 
 def replaceable_track_id(coord: SboomCoordinator, pair_id: str) -> str | None:
-    """Only a synchronized, confirmed track can be explicitly paused and replaced."""
+    """Only replace a synchronized track through the confirmed master."""
     info = resolve_stereo(coord)
     if _playback_error(coord, info, pair_target=True, pair_id=pair_id, replacing=True):
         return None
@@ -501,9 +501,11 @@ def verify_selection(coord: SboomCoordinator, expected: StereoPairInfo) -> Stere
 
 
 @contextmanager
-def stereo_pause(coord: SboomCoordinator, pair_id: str) -> Iterator[None]:
-    """A pair pause validates the route but must remain possible while busy."""
+def stereo_command(coord: SboomCoordinator, pair_id: str, action: str) -> Iterator[None]:
+    """Volume and pause stay available during playback. Skip requires the active route."""
     expected = resolve_stereo(coord)
+    skip = action in {"next", "previous", "prev"}
+    track_id = replaceable_track_id(coord, pair_id) if skip else None
 
     def check() -> None:
         current = verify_selection(coord, expected)
@@ -514,45 +516,12 @@ def stereo_pause(coord: SboomCoordinator, pair_id: str) -> Iterator[None]:
         if error := pair_route_error(coord, current.partner):
             raise error
 
+        if skip and (not track_id or replaceable_track_id(coord, pair_id) != track_id):
+            raise StereoPlaybackError("stereo_track_changed", "Дождитесь общего трека на обеих колонках.", {})
+
     check()
     with validate_before_send(check):
         yield
-
-
-async def _pause_for_replacement(
-    coord: SboomCoordinator, info: StereoPairInfo, pair_id: str, expected_track: str
-) -> None:
-    """Pause only the known master. Never infer a successful pause from a local patch."""
-    def check() -> None:
-        verify_selection(coord, info)
-        if not expected_track or replaceable_track_id(coord, pair_id) != expected_track:
-            raise StereoPlaybackError(
-                "stereo_track_changed", "Воспроизведение изменилось. Выберите трек ещё раз.", {}
-            )
-
-    check()
-    async with asyncio.timeout(6):
-        with validate_before_send(check):
-            await coord.client.media_pause()
-        for attempt in range(5):
-            verify_selection(coord, info)
-            if attempt:
-                await asyncio.sleep(0.35)
-            reports = await asyncio.gather(
-                coord.async_read_playback(), info.partner.async_read_playback(), return_exceptions=True
-            )
-            verify_selection(coord, info)
-            for report in reports:
-                if isinstance(report, BaseException):
-                    raise report
-            if any(t and t.track_id != expected_track for t in reports):
-                break
-            if all(t and t.playing_known and not t.playing and not t.buffering for t in reports):
-                return
-    raise StereoPlaybackError(
-        "stereo_pause_unconfirmed",
-        "Нет подтверждения паузы от обеих колонок. Новый трек не запущен.", {},
-    )
 
 
 @asynccontextmanager
@@ -564,22 +533,17 @@ async def async_stereo_playback(
 
     def check() -> None:
         current = verify_selection(coord, info)
+        if replace_track_id is not None:
+            if not pair_id or not replace_track_id or replaceable_track_id(coord, pair_id) != replace_track_id:
+                raise StereoPlaybackError(
+                    "stereo_track_changed", "Текущий трек или состав пары изменился.", {}
+                )
+            return
         error = _playback_error(coord, current, pair_target=pair_id is not None, pair_id=pair_id)
         if error:
             raise error
-        if replace_track_id is not None and any(
-            not c or not c.track or c.track.track_id != replace_track_id
-            for c in (coord, current.partner)
-        ):
-            raise StereoPlaybackError("stereo_track_changed", "Текущий трек изменился.", {})
 
-    if replace_track_id is not None:
-        if not pair_id or not replace_track_id or replaceable_track_id(coord, pair_id) != replace_track_id:
-            raise StereoPlaybackError("stereo_track_changed", "Текущий трек или состав пары изменился.", {})
-    else:
-        error = _playback_error(coord, info, pair_target=pair_id is not None, pair_id=pair_id)
-        if error:
-            raise error
+    check()
     if info.status == "unpaired":
         with validate_before_send(check):
             yield
@@ -594,8 +558,6 @@ async def async_stereo_playback(
     async with playback.lock:
         playback.replacing = replace_track_id is not None
         try:
-            if pair_id and replace_track_id is not None:
-                await _pause_for_replacement(coord, info, pair_id, replace_track_id)
             check()
             # A failed/cancelled call creates no reservation and cannot undo an earlier ACK.
             with validate_before_send(check):

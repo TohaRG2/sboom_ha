@@ -63,7 +63,7 @@ from .lyrics_client import Lyrics
 from .lyrics_manager import LyricsManager
 from .play_history import async_get_play_history, listening_item
 from .raw_channel import RawChannel
-from .stereo import StereoPlaybackError, async_stereo_playback, stereo_pause
+from .stereo import StereoPlaybackError, async_stereo_playback, stereo_command
 
 # Event types для HA event bus.
 EVENT_TRACK_CHANGED = "sboom_track_changed"
@@ -582,9 +582,12 @@ class SboomCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             async with self._playback_attempt(pair_id):
                 await method()
                 self._apply_optimistic_for(action, value)
-        elif action == "pause" and pair_id is not None:
-            with stereo_pause(self, pair_id):
-                await method()
+        elif pair_id is not None and action in {"pause", "volume", "next", "previous", "prev"}:
+            with stereo_command(self, pair_id, action):
+                if value_kind is None:
+                    await method()
+                else:
+                    await method(value)
             self._apply_optimistic_for(action, value)
         else:
             if value_kind is None:
@@ -594,18 +597,6 @@ class SboomCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             self._apply_optimistic_for(action, value)
         if action in _REFRESH_ACTIONS:
             await self.async_request_refresh()
-
-
-    async def async_read_playback(self) -> TrackInfo | None:
-        """Immediately poll native metadata without treating an optimistic pause as a reply."""
-        async with self._poll_lock:
-            generation = self._mutations
-            track = await self.client.get_metadata()
-            if self._mutations != generation:
-                return None
-            self.track = self._stamp_track(track)
-            self.async_update_listeners()
-            return self.track
 
     async def async_play_deeplink(
         self, deeplink: str, *, pair_id: str | None = None, replace_track_id: str | None = None

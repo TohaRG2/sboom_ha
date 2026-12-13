@@ -53,8 +53,49 @@ export class SboomFeedBase extends LitElement {
   }
 
   disconnectedCallback() {
+    this._closePicker();
     super.disconnectedCallback();
     this._teardownFeed();
+  }
+
+  _closePicker() {
+    this._picker = false;
+    if (this._outsidePicker) window.removeEventListener("click", this._outsidePicker);
+  }
+
+  _togglePicker(event) {
+    event?.stopPropagation();
+    if (this._picker) return this._closePicker();
+    this._picker = true;
+    this._outsidePicker ??= () => this._closePicker();
+    window.addEventListener("click", this._outsidePicker);
+  }
+
+  async _onPickerKey(event) {
+    const root = event.currentTarget;
+    if (event.key === "Escape" && this._picker) {
+      event.preventDefault();
+      event.stopPropagation();
+      this._closePicker();
+      root.querySelector(".brand").focus();
+      return;
+    }
+    if (!["ArrowDown", "ArrowUp", "Home", "End"].includes(event.key)) return;
+    if (!this._picker && !root.querySelector(".brand.switch")) return;
+    event.preventDefault();
+    if (!this._picker) {
+      this._togglePicker(event);
+      await this.updateComplete;
+    }
+    const items = [...root.querySelectorAll('[role="menuitemradio"]')];
+    if (!items.length) return;
+    const i = items.indexOf(event.target);
+    const last = items.length - 1;
+    const up = event.key === "ArrowUp";
+    if (event.key === "Home") items[0].focus();
+    else if (event.key === "End") items[last].focus();
+    else if (i < 0) items[up ? last : 0].focus();
+    else items[(i + (up ? -1 : 1) + items.length) % items.length].focus();
   }
 
   updated(changed) {

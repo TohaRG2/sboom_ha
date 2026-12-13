@@ -131,16 +131,16 @@ class StereoTarget:
         }
 
     def control_state(self) -> dict[str, Any]:
-        volumes = {}
-        for member in self.members:
-            channel = resolve_stereo(member).channel
-            level = getattr(member.state, "volume_percent", None)
-            if channel in ("left", "right") and member.connected and type(level) is int:
-                volumes[channel] = level
         return {
             "replace_track_id": replaceable_track_id(self.route, self.pair_id),
-            "channel_volumes": volumes,
+            "shared_volume": True,
         }
+
+    @property
+    def volume_percent(self) -> int | None:
+        # A follower's last poll can lag one interval behind the master.
+        route = self.route
+        return getattr(route.state, "volume_percent", None) if route.connected else None
 
     async def set_channel_volume(self, channel: str, value: int) -> None:
         if channel not in ("left", "right") or type(value) is not int or not 0 <= value <= 100:
@@ -172,7 +172,11 @@ class SboomStereoPlayer(SboomMediaPlayer):
     _attr_name = None
     _attr_entity_registry_enabled_default = False
     _attr_icon = "mdi:speaker-multiple"
-    _attr_supported_features = MediaPlayerEntityFeature.PLAY | MediaPlayerEntityFeature.PAUSE
+    _attr_supported_features = (
+        MediaPlayerEntityFeature.PLAY | MediaPlayerEntityFeature.PAUSE
+        | MediaPlayerEntityFeature.VOLUME_SET | MediaPlayerEntityFeature.NEXT_TRACK
+        | MediaPlayerEntityFeature.PREVIOUS_TRACK
+    )
 
     def __init__(self, registry: StereoPlayerRegistry, key: tuple[str, str], owner: str) -> None:
         self._registry = registry
@@ -197,8 +201,10 @@ class SboomStereoPlayer(SboomMediaPlayer):
         return target.source if (target := self._target) else None
 
     @property
-    def volume_level(self) -> None:
-        return None
+    def volume_level(self) -> float | None:
+        target = self._target
+        level = target.volume_percent if target else None
+        return level / 100 if level is not None else None
 
     @property
     def is_volume_muted(self) -> None:
@@ -231,11 +237,20 @@ class SboomStereoPlayer(SboomMediaPlayer):
             coro.close()
         raise HomeAssistantError("Выберите отдельную колонку для этой команды.")
 
-    async def _pair_command(self, action: str) -> None:
+    async def _pair_command(self, action: str, *args: int) -> None:
         if not (target := self._target):
             raise HomeAssistantError("Стереопара недоступна. Проверьте состав пары.")
         route = target.command_route()
-        await super()._run_command(route.async_execute(action, pair_id=self._pair_id), action=action)
+        await super()._run_command(route.async_execute(action, *args, pair_id=self._pair_id), action=action)
+
+    async def async_set_volume_level(self, volume: float) -> None:
+        await self._pair_command("volume", max(0, min(100, round(volume * 100))))
+
+    async def async_media_next_track(self) -> None:
+        await self._pair_command("next")
+
+    async def async_media_previous_track(self) -> None:
+        await self._pair_command("previous")
 
     async def async_media_play(self) -> None:
         await self._pair_command("play")

@@ -21,6 +21,7 @@
  */
 
 import { LitElement, html, css, nothing } from "../lit-base.js";
+import { choiceStyles } from "./sboom-tokens.css.js";
 import { targetFields } from "./sboom-target.js";
 const _historyVersion = new URL(import.meta.url).searchParams.get("v");
 await import(`./sboom-history.js${_historyVersion ? `?v=${_historyVersion}` : ""}`);
@@ -48,7 +49,6 @@ class SboomBrowse extends LitElement {
       _navLoading: { type: Boolean, state: true },
       _pendingId: { type: String, state: true },
       _historyRevision: { type: Number, state: true },
-      _replacement: { state: true },
       _replacing: { state: true },
     };
   }
@@ -89,7 +89,6 @@ class SboomBrowse extends LitElement {
   }
 
   _cancelRequests() {
-    this._replacement = null;
     this._replacing = false;
     this._generation++;
     this._reqId++;
@@ -116,7 +115,6 @@ class SboomBrowse extends LitElement {
   }
 
   updated(changed) {
-    if (this._replacement && this._replacement.previous !== this._replaceTrackId) this._replacement = null;
     const sourceChanged = this.pairId && changed.has("stereo") &&
       changed.get("stereo")?.source_entry_id !== this.stereo?.source_entry_id;
     if (sourceChanged || changed.has("currentTrackId") || changed.has("historyTrackKey")) this._historyRevision += 1;
@@ -411,27 +409,6 @@ class SboomBrowse extends LitElement {
     return this.pairId && previous && previous === String(this.currentTrackId) ? previous : null;
   }
 
-  async _confirmReplacement() {
-    const pending = this._replacement;
-    this._replacement = null;
-    if (!pending || this._replacing || pending.pair !== this.pairId || pending.previous !== this._replaceTrackId) return;
-    return this._play(pending.contentId, pending.pt, false, pending.item, pending.previous);
-  }
-
-  _renderReplacement() {
-    if (this._replacing) return html`<div class="replace" role="status">Ждём паузы на обеих колонках…</div>`;
-    const pending = this._replacement;
-    if (!pending) return nothing;
-    return html`<div class="replace" role="group" aria-label="Сменить музыку">
-      <strong>${pending.item.title || "Сменить музыку"}</strong>
-      <span>Приостановить текущий трек на обеих колонках и включить выбранную музыку?</span>
-      <div>
-        <button class="section-tab" aria-pressed="true" @click=${this._confirmReplacement}>Пауза и запуск</button>
-        <button class="section-tab" @click=${() => { this._replacement = null; }}>Отмена</button>
-      </div>
-    </div>`;
-  }
-
   _canPlay() {
     if (this._replacing) return false;
     if (!this.hass || this.isConnected === false || !targetFields(this.entryId, this.pairId)) return false;
@@ -442,17 +419,9 @@ class SboomBrowse extends LitElement {
     return true;
   }
 
-  async _play(contentId, pt, silent, item = {}, replaceTrack = null) {
+  async _play(contentId, pt, silent, item = {}) {
     if (!contentId || !this._canPlay()) return;
-    if (this._replaceTrackId && !replaceTrack) {
-      this._replacement = { pair: this.pairId, previous: this._replaceTrackId, contentId, pt, item };
-      this.updateComplete?.then(() => {
-        const prompt = this.renderRoot?.querySelector(".replace");
-        prompt?.scrollIntoView({ block: "nearest" });
-        prompt?.querySelector("button")?.focus({ preventScroll: true });
-      });
-      return;
-    }
+    const replaceTrack = this._replaceTrackId;
     const generation = this._generation;
     // Дедуп: один пользовательский клик может породить 2 события (pointer/
     // click + ре-рендер) — не шлём одинаковую play-команду дважды за 2с,
@@ -541,6 +510,7 @@ class SboomBrowse extends LitElement {
 
   static get styles() {
     return css`
+      ${choiceStyles}
       :host {
         display: block;
         color: var(--sb-ink);
@@ -550,20 +520,6 @@ class SboomBrowse extends LitElement {
       .card {
         position: relative;
       }
-      .replace {
-        display: grid;
-        gap: 8px;
-        margin: 12px 0;
-        padding: 14px;
-        border: 1px solid var(--sb-line);
-        border-radius: var(--sb-radius-sm);
-        color: var(--sb-ink);
-        background: var(--sb-elev);
-        font-size: 14px;
-        overflow-wrap: anywhere;
-      }
-      .replace > div { display: flex; gap: 6px; flex-wrap: wrap; }
-
       /* ── Строка поиска (персистентная) ───────────────────────── */
       form {
         position: relative;
@@ -604,7 +560,7 @@ class SboomBrowse extends LitElement {
         transition: border-color 0.18s ease, box-shadow 0.18s ease;
       }
       input::placeholder {
-        color: var(--sb-ink-faint);
+        color: var(--sb-ink-dim);
       }
       input:hover {
         border-color: color-mix(in srgb, var(--sb-ink) 16%, transparent);
@@ -646,34 +602,14 @@ class SboomBrowse extends LitElement {
       .section-tabs {
         display: flex;
         gap: 8px;
-        padding: 16px 0 12px;
+        padding: 12px 0;
       }
-      .section-tab {
-        border: 1px solid var(--sb-line);
-        border-radius: var(--sb-radius-sm);
-        background: transparent;
-        color: var(--sb-ink-dim);
-        padding: 8px 14px;
-        font: inherit;
-        font-size: 13px;
-        cursor: pointer;
-      }
-      .section-tab[aria-pressed="true"] {
-        color: var(--sb-ink);
-        background: var(--sb-elev-2);
-        border-color: var(--sb-accent);
-      }
-      .section-tab:focus-visible {
-        outline: 2px solid var(--sb-accent);
-        outline-offset: 3px;
-      }
-      .section-tab:disabled { opacity: .45; cursor: default; }
       .back {
         display: inline-flex;
         align-items: center;
         justify-content: center;
-        width: 32px;
-        height: 32px;
+        width: var(--sb-button-height);
+        height: var(--sb-button-height);
         flex: none;
         border: 1px solid var(--sb-line);
         border-radius: var(--sb-radius-sm);
@@ -726,7 +662,7 @@ class SboomBrowse extends LitElement {
         font-weight: 600;
         text-transform: uppercase;
         letter-spacing: 0.14em;
-        color: var(--sb-ink-faint);
+        color: var(--sb-ink-dim);
       }
       .view-head h2 .count {
         color: var(--sb-ink-dim);
@@ -735,8 +671,8 @@ class SboomBrowse extends LitElement {
         display: inline-flex;
         align-items: center;
         justify-content: center;
-        width: 30px;
-        height: 30px;
+        width: var(--sb-button-height);
+        height: var(--sb-button-height);
         border: 1px solid var(--sb-line);
         border-radius: var(--sb-radius-sm);
         background: transparent;
@@ -796,7 +732,7 @@ class SboomBrowse extends LitElement {
         font-weight: 600;
         text-transform: uppercase;
         letter-spacing: 0.14em;
-        color: var(--sb-ink-faint);
+        color: var(--sb-ink-dim);
       }
 
       /* ── Горизонтальный shelf тайлов ─────────────────────────── */
@@ -864,7 +800,7 @@ class SboomBrowse extends LitElement {
         font-weight: 600;
         text-transform: uppercase;
         letter-spacing: 0.14em;
-        color: var(--sb-ink-faint);
+        color: var(--sb-ink-dim);
       }
       .entity-name {
         margin: 0;
@@ -1253,7 +1189,7 @@ class SboomBrowse extends LitElement {
           <input
             type="search"
             aria-label="Поиск в каталоге"
-            placeholder="Поиск треков, исполнителей, плейлистов…"
+            placeholder="Поиск музыки"
             .value=${this._query}
             @input=${this._onInput}
             autocomplete="off"
@@ -1274,15 +1210,14 @@ class SboomBrowse extends LitElement {
         </form>
 
         <div class="section-tabs" role="group" aria-label="Раздел каталога">
-          <button class="section-tab" aria-pressed=${String(this._active.kind === "queue")}
+          <button aria-pressed=${String(this._active.kind === "queue")}
             ?disabled=${!targetFields(this.entryId, this.pairId)}
             @click=${() => { this._stack = [{ kind: "queue" }]; this._query = ""; this._fetchQueue(); }}>Очередь</button>
-          <button class="section-tab" aria-pressed=${String(this._active.kind === "history")}
+          <button aria-pressed=${String(this._active.kind === "history")}
             ?disabled=${!targetFields(this.entryId, this.pairId)}
             @click=${() => { this._stack = [{ kind: "history" }]; this._query = ""; }}>История</button>
         </div>
 
-        ${this._renderReplacement()}
         ${drilled
           ? html`<div class="nav">
               <button class="back" @click=${this._pop} aria-label="Назад">

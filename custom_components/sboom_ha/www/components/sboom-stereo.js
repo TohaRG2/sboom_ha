@@ -28,8 +28,20 @@ class SboomStereo extends LitElement {
   static get styles() {
     return css`
       :host { display: block; }
-      .pair { padding: 14px 18px; border-radius: 16px; background: var(--ha-card-background, var(--card-background-color, #202025)); color: var(--primary-text-color, #fff); font-size: 13px; line-height: 1.5; }
-      .details { color: var(--secondary-text-color, #aaa); }
+      .pair {
+        margin-top: 10px;
+        padding: 12px 16px;
+        background: var(--sb-elev);
+        border: 1px solid var(--sb-line);
+        border-radius: var(--sb-radius);
+        color: var(--sb-ink);
+        font: var(--sb-control-font);
+        line-height: 1.55;
+        overflow-wrap: anywhere;
+      }
+      .details { color: var(--sb-ink-dim); font-weight: 400; }
+      .members { display: flex; flex-wrap: wrap; gap: 2px 20px; margin-top: 3px; }
+      .members .details { flex: 1 1 150px; }
       .blocked { margin-top: 6px; color: var(--warning-color, #ffcb73); }
     `;
   }
@@ -40,12 +52,12 @@ class SboomStereo extends LitElement {
     return html`<div class="pair">
       <strong>${STATUS[stereo.stereo_pair_status]}</strong>
       ${stereo.members?.length ? html`
-        ${stereo.members.map(({ entry_id, channel }) => html`<div class="details">
+        <div class="members">${stereo.members.map(({ entry_id, channel }) => html`<div class="details">
           ${channelLabel(channel)} · ${this.devices.find(d => d.entry_id === entry_id)?.name || "не подключён"}
-        </div>`)}
-        ${stereo.channel_volumes ? nothing : html`<div class="details">Для настройки громкости выберите отдельную колонку.</div>`}
+        </div>`)}</div>
+        ${stereo.shared_volume ? nothing : html`<div class="details">Для настройки громкости выберите отдельную колонку.</div>`}
       ` : html`<div class="details">${channel ? html`${channel} · ` : nothing}${this._partnerName}</div>`}
-      ${stereo.replace_track_id ? html`<div class="details">Чтобы сменить музыку, выберите трек в каталоге.</div>` :
+      ${stereo.replace_track_id ? html`<div class="details">Сменить трек можно прямо в каталоге.</div>` :
         stereo.stereo_playback_blocked ? html`<div class="blocked" role="status">${stereo.stereo_playback_block_reason || "Запуск временно недоступен. Проверьте партнёра стереопары."}</div>` : nothing}
     </div>`;
   }

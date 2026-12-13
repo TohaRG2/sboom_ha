@@ -125,10 +125,10 @@ async def test_virtual_controller_uses_one_playing_member_and_propagates_start_g
     right.async_execute = AsyncMock()
     assert entity.media_title == "Правый"
     await entity.async_media_pause()
-    with pytest.raises(HomeAssistantError, match="отдельную"):
-        await entity.async_set_volume_level(0.42)
+    await entity.async_set_volume_level(0.42)
     assert right.async_execute.await_args_list[0].args == ("pause",)
-    assert entity.volume_level is None
+    assert entity.volume_level == right.state.volume_percent / 100
+    assert right.async_execute.await_args.args == ("volume", 42)
     left.async_execute.assert_not_awaited()
     right.async_execute.side_effect = HomeAssistantError("Партнёр уже воспроизводит")
     with pytest.raises(HomeAssistantError, match="Партнёр"):
@@ -138,7 +138,7 @@ async def test_virtual_controller_uses_one_playing_member_and_propagates_start_g
     left._set_connected(False)
     with pytest.raises(HomeAssistantError):
         await entity.async_media_play()
-    assert right.async_execute.await_count == 2
+    assert right.async_execute.await_count == 3
 
 
 @pytest.mark.asyncio

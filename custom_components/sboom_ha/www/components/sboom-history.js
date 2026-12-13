@@ -1,5 +1,6 @@
 /** Personal successful launches, persisted by Home Assistant. */
 import { LitElement, html, css, nothing } from "../lit-base.js";
+import { choiceStyles } from "./sboom-tokens.css.js";
 import { targetFields } from "./sboom-target.js";
 
 class SboomHistory extends LitElement {
@@ -132,11 +133,11 @@ class SboomHistory extends LitElement {
         <button aria-pressed=${String(this._order === "recent")} ?disabled=${this._busy} @click=${() => this._sort("recent")}>Недавние</button>
         <button aria-pressed=${String(this._order === "frequent")} ?disabled=${this._busy} @click=${() => this._sort("frequent")}>Частые</button>
       </div>
-      ${!this.pairId && this._items.length ? html`<button class="clear" ?disabled=${this._busy} @click=${this._clear}>
+      ${!this.pairId && this._items.length ? html`<button class="action clear" ?disabled=${this._busy} @click=${this._clear}>
         ${this._confirmClear ? "Подтвердить очистку" : this._scope === "played" ? "Очистить историю колонки" : "Очистить мои запуски"}</button>` : nothing}
-      ${!this.pairId && this._confirmClear ? html`<button @click=${() => { this._confirmClear = false; }}>Отмена</button>` : nothing}
+      ${!this.pairId && this._confirmClear ? html`<button class="action" @click=${() => { this._confirmClear = false; }}>Отмена</button>` : nothing}
     </div>
-    ${this._error ? html`<p class="error" role="alert">${this._error} <button @click=${this._load}>Повторить</button></p>` : nothing}
+    ${this._error ? html`<p class="error" role="alert">${this._error} <button class="action" @click=${this._load}>Повторить</button></p>` : nothing}
     ${this._busy ? html`<p role="status">Загрузка истории…</p>` : nothing}
     ${!this._items.length && !this._busy && !this._error ? html`<p class="empty">${this._scope === "played" ? "Здесь появятся треки, которые играет эта колонка." : "Здесь появятся ваши запуски из каталога. Найдите музыку и нажмите «Слушать»."}</p>` : nothing}
     <ul>${this._items.map((item) => html`<li>
@@ -150,22 +151,18 @@ class SboomHistory extends LitElement {
   }
 
   static styles = css`
+    ${choiceStyles}
     :host { display: block; color: var(--sb-ink); font: inherit; }
     .toolbar { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; margin-bottom: 16px; }
     .scopes { display: flex; gap: 8px; flex-wrap: wrap; }
     .hint { margin: 10px 0 18px; }
     .orders { display: flex; gap: 4px; margin-right: auto; }
-    button { font: inherit; font-size: 13px; color: var(--sb-ink-dim); background: transparent; border: 1px solid var(--sb-line); border-radius: var(--sb-radius-sm); padding: 8px 10px; cursor: pointer; }
-    button[aria-pressed="true"] { color: var(--sb-ink); background: var(--sb-elev-2); border-color: var(--sb-accent); }
-    button:focus-visible { outline: 2px solid var(--sb-accent); outline-offset: 2px; }
-    button:disabled { opacity: .5; cursor: default; }
-    .clear { font-size: 12px; }
     p { font-size: 13px; line-height: 1.6; color: var(--sb-ink-dim); }
     .error { color: var(--error-color, #db4437); overflow-wrap: anywhere; }
     .empty { padding: 20px 0; }
     ul { list-style: none; margin: 0; padding: 0; max-height: 560px; overflow-y: auto; }
     li + li { border-top: 1px solid var(--sb-line); }
-    .item { display: flex; width: 100%; align-items: center; gap: 12px; text-align: left; border: 0; padding: 10px 4px; }
+    .item { font: inherit; color: var(--sb-ink); cursor: pointer; background: transparent; border-radius: var(--sb-radius-sm); display: flex; width: 100%; align-items: center; gap: 12px; text-align: left; border: 0; padding: 10px 4px; }
     .item:hover { background: var(--sb-elev-2); }
     img, .art { width: 42px; height: 42px; border-radius: 6px; object-fit: cover; flex-shrink: 0; }
     .art { display: grid; place-items: center; background: var(--sb-elev-2); font-size: 23px; }
