@@ -441,6 +441,7 @@ async def ws_release(
     {
         vol.Required("type"): "sboom/play",
         vol.Optional("replace_track_id"): str,
+        vol.Optional("release_id"): str,
         vol.Exclusive("deeplink", "target"): str,
         vol.Exclusive("url", "target"): str,
         # content_id — НЕ "id": ключ "id" зарезервирован WS-протоколом HA
@@ -507,8 +508,18 @@ async def ws_play(
         )
         return
 
+    release_id = msg.get("release_id")
+    if release_id is not None and not (
+        isinstance(target, StereoTarget) and "content_id" in msg
+        and (msg.get("pt") or msg.get("kind")) == "track" and re.fullmatch("[0-9]+", release_id)
+    ):
+        connection.send_error(msg["id"], "invalid_args", "Укажите альбом для трека стереопары.")
+        return
+
     try:
-        if isinstance(target, StereoTarget):
+        if isinstance(target, StereoTarget) and "deeplink" not in msg:
+            response = await target.async_play_catalog(deeplink, msg.get("replace_track_id"), release_id)
+        elif isinstance(target, StereoTarget):
             response = await target.command_route().async_play_deeplink(
                 deeplink, pair_id=target.pair_id, replace_track_id=msg.get("replace_track_id"),
             )
@@ -640,7 +651,7 @@ async def ws_command(
                     duration = getattr(route.track, "duration_sec", None)
                     if not duration or type(value) is not int or not 0 <= value <= duration:
                         raise ValueError("Позиция вне трека.")
-            elif action not in ("play", "pause", "volume", "next", "prev", "previous", "mute", "unmute", "find_remote"):
+            elif action not in ("play", "pause", "volume", "mute", "unmute", "find_remote"):
                 raise ValueError("Для этой команды выберите отдельную колонку.")
             if action == "volume" and (type(value) is not int or not 0 <= value <= 100):
                 raise ValueError("Укажите громкость от 0 до 100.")

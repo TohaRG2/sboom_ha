@@ -26,6 +26,7 @@ _PLAYBACK_DATA = f"{DOMAIN}_stereo_playback"
 _OBSERVED_PEERS = f"{DOMAIN}_stereo_observed_peers"
 _RESERVATION_SECONDS = 15.0
 TRACK_COMMANDS = frozenset({
+    "prev", "previous", "next",
     "like", "remove_like", "dislike", "remove_dislike", "shuffle", "repeat", "playback_speed", "seek",
 })
 _INVALID_STEREO_FIELDS = frozenset(
@@ -69,6 +70,26 @@ class _PairPlayback:
     pair_target: bool = False
     replacing: bool = False
     reserved_until: float = 0.0
+    started_at: float = 0.0
+    before: dict[str, tuple[str | None, int | None, str | None]] = field(default_factory=dict)
+    resume: bool = False
+
+    def confirmed(self, first: SboomCoordinator, second: SboomCoordinator) -> bool:
+        """Only native reports from both sides can end a pair reservation early."""
+        if not self.pair_target or not self.before:
+            return False
+        for member in (first, second):
+            track = member.track
+            previous = self.before.get(member.entry.entry_id)
+            if (not previous or not track or not track.track_id or track.buffering
+                    or not track.playing_known
+                    or (getattr(member, "playback_updated_at", None) or 0) <= self.started_at):
+                return False
+            switched_queue = track.playlist_id and track.playlist_id != previous[2]
+            resumed = self.resume and track.position_ts_ms and track.position_ts_ms != previous[1]
+            if track.track_id == previous[0] and not (switched_queue or resumed):
+                return False
+        return first.track.track_id == second.track.track_id and first.track.playing == second.track.playing
 
 
 def _text(value: Any) -> str | None:
@@ -448,6 +469,7 @@ def _playback_error(
         playback
         and (pair_target or playback.pair_target or playback.owner != coord.entry.entry_id)
         and playback.reserved_until > now
+        and not playback.confirmed(coord, partner)
     ):
         return StereoPlaybackError(
             "stereo_partner_reserved",
@@ -540,14 +562,23 @@ def control_track_id(coord: SboomCoordinator, pair_id: str) -> str | None:
     return track_id if track_id and track_id == info.partner.track.track_id else None
 
 
+def pair_play_action(coord: SboomCoordinator, pair_id: str) -> str:
+    """R2 resumes after seek. A plain Play at EOF resumes past the end."""
+    if control_track_id(coord, pair_id):
+        partner = resolve_stereo(coord).partner
+        if partner and pair_track_finished(coord, partner):
+            return "restart"
+        if partner and coord.track.playing and partner.track.playing:
+            return "playing"
+    return "play"
+
+
 @contextmanager
 def stereo_command(coord: SboomCoordinator, pair_id: str, action: str) -> Iterator[None]:
     """Validate the route and pin track-dependent commands until the socket write."""
     expected = resolve_stereo(coord)
-    skip = action in {"next", "previous", "prev"}
-    needs_track = skip or action in TRACK_COMMANDS
-    identify = replaceable_track_id if skip else control_track_id
-    track_id = identify(coord, pair_id) if needs_track else None
+    needs_track = action in TRACK_COMMANDS
+    track_id = control_track_id(coord, pair_id) if needs_track else None
 
     def check() -> None:
         current = verify_selection(coord, expected)
@@ -558,7 +589,7 @@ def stereo_command(coord: SboomCoordinator, pair_id: str, action: str) -> Iterat
         if error := pair_route_error(coord, current.partner):
             raise error
 
-        if needs_track and (not track_id or identify(coord, pair_id) != track_id):
+        if needs_track and (not track_id or control_track_id(coord, pair_id) != track_id):
             raise StereoPlaybackError("stereo_track_changed", "Дождитесь общего трека на обеих колонках.", {})
 
     check()
@@ -569,12 +600,20 @@ def stereo_command(coord: SboomCoordinator, pair_id: str, action: str) -> Iterat
 @asynccontextmanager
 async def async_stereo_playback(
     coord: SboomCoordinator, *, pair_id: str | None = None, replace_track_id: str | None = None,
+    resume: bool = False,
 ) -> AsyncIterator[None]:
     """Serialize paired native commands and reserve successful starts until metadata arrives."""
     info = resolve_stereo(coord)
+    resume_id = control_track_id(coord, pair_id) if resume and pair_id else None
+    restart = bool(resume_id and info.partner and pair_track_finished(coord, info.partner))
 
     def check() -> None:
         current = verify_selection(coord, info)
+        if resume_id and (
+            control_track_id(coord, pair_id) != resume_id
+            or pair_track_finished(coord, current.partner) != restart
+        ):
+            raise StereoPlaybackError("stereo_track_changed", "Текущий трек изменился.", {})
         if replace_track_id is not None:
             if not pair_id or not replace_track_id or replaceable_track_id(coord, pair_id) != replace_track_id:
                 raise StereoPlaybackError(
@@ -601,9 +640,19 @@ async def async_stereo_playback(
         playback.replacing = replace_track_id is not None
         try:
             check()
+            started_at = monotonic()
+            before = {
+                c.entry.entry_id: (
+                    c.track.track_id, getattr(c.track, "position_ts_ms", None), getattr(c.track, "playlist_id", None),
+                )
+                for c in (coord, info.partner) if pair_id and c and c.track
+            }
             # A failed/cancelled call creates no reservation and cannot undo an earlier ACK.
             with validate_before_send(check):
                 yield
+            playback.before = before
+            playback.started_at = started_at
+            playback.resume = resume
             playback.owner = coord.entry.entry_id
             playback.pair_target = pair_id is not None
             playback.reserved_until = monotonic() + _RESERVATION_SECONDS

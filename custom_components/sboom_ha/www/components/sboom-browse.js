@@ -444,6 +444,10 @@ class SboomBrowse extends LitElement {
         content_id: contentId,
         pt: pt || "track",
         ...(replaceTrack ? { replace_track_id: replaceTrack } : {}),
+        // A single has no album queue to preserve. R2 can ignore its release link.
+        ...(this.pairId && pt === "track" && this._active?.kind === "album"
+          && this._active.data?.id && this._active.data.tracks?.length !== 1
+          ? { release_id: String(this._active.data.id) } : {}),
         ...targetFields(this.entryId, this.pairId),
         history_item: {
           title: String(item.title || contentId).slice(0, 512),
@@ -455,7 +459,7 @@ class SboomBrowse extends LitElement {
       if (!res?.success) throw new Error(res?.message || res?.block_reason || "Колонка не подтвердила запуск");
       this._historyRevision += 1;
       console.info("[sboom] _play WS result", res);
-      if (!silent) this._toast("Запущено", "success");
+      if (!silent) this._toast(this.pairId && pt !== "track" ? "Команда принята" : "Запущено", "success");
     } catch (err) {
       if (generation !== this._generation) return;
       if (this._lastPlayId === playKey) this._lastPlayId = null;

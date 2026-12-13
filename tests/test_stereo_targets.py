@@ -388,6 +388,111 @@ async def test_pair_transport_only_addresses_master(live, action, method):
     getattr(left.client, method).assert_not_awaited()
 
 
+@pytest.mark.parametrize("action", ["next", "prev", "previous"])
+async def test_paused_skip_uses_matching_track_and_rejects_stale_click(live, action):
+    hass, slave, master, _ = live
+    method = "media_next" if action == "next" else "media_prev"
+    for member in (slave, master):
+        member.track = make_track(playing=False, track_id="1001")
+        setattr(member.client, method, AsyncMock())
+    conn = connection()
+    msg = {"id": 13, "pair_id": PAIR_ID, "action": action, "track_id": "1001"}
+    await ws.ws_command(hass, conn, msg)
+    conn.send_error.assert_not_called()
+    getattr(master.client, method).assert_awaited_once()
+    for member in (slave, master):
+        member.track = make_track(playing=True, track_id="1002")
+    await ws.ws_command(hass, conn, msg)
+    assert conn.send_error.call_args.args[1] == "stereo_track_changed"
+    getattr(master.client, method).assert_awaited_once()
+    getattr(slave.client, method).assert_not_awaited()
+
+
+async def test_resume_pause_resume_releases_only_after_both_reports(live):
+    _, slave, master, _ = live
+    master.client.media_play = AsyncMock()
+    master.client.media_pause = AsyncMock()
+    for member in (slave, master):
+        member.track = make_track(playing=False, track_id="12", position_ts_ms=111)
+    await master.async_execute("play", pair_id=PAIR_ID)
+    await master.async_execute("pause", pair_id=PAIR_ID)
+    master.track = master._stamp_track(make_track(playing=False, track_id="12", position_ts_ms=222))
+    with pytest.raises(HomeAssistantError):
+        await master.async_execute("play", pair_id=PAIR_ID)
+    slave.track = slave._stamp_track(make_track(playing=False, track_id="12", position_ts_ms=224))
+    await master.async_execute("play", pair_id=PAIR_ID)
+    assert master.client.media_play.await_count == 2
+
+
+async def test_pair_play_restarts_finished_track_without_playing_past_end(live):
+    _, slave, master, _ = live
+    master.track = make_track(playing=False, position_sec=101, duration_sec=101)
+    slave.track = make_track(playing=True, position_sec=103, duration_sec=101)
+    master.client.seek_to = AsyncMock()
+    master.client.media_play = AsyncMock()
+    await master.async_execute("play", pair_id=PAIR_ID)
+    master.client.seek_to.assert_awaited_once_with(0)
+    master.client.media_play.assert_not_awaited()
+
+
+async def test_pair_play_is_idempotent_after_seek(live):
+    _, slave, master, _ = live
+    for member in (slave, master):
+        member.track = make_track(playing=True, track_id="12", position_sec=49)
+        member.client.media_play = AsyncMock()
+    await master.async_execute("play", pair_id=PAIR_ID)
+    for member in (slave, master):
+        member.client.media_play.assert_not_awaited()
+
+
+@pytest.mark.parametrize("observed", ["both", "master", "paused", "other", "none", "wrong_album"])
+async def test_pair_catalog_waits_for_observed_playback_before_recording(live, monkeypatch, observed):
+    hass, slave, master, _ = live
+    monkeypatch.setattr(stereo_player, "_TRACK_CONFIRM_TIMEOUT", 0.02)
+
+    async def accept(client, url):
+        for member in (slave, master):
+            if observed == "none" or (observed == "master" and member is slave):
+                continue
+            member.track = member._stamp_track(make_track(
+                playing=observed != "paused", track_id="13" if observed == "other" else "42",
+                position_ts_ms=777,
+            ))
+            member.track.playlist_id = "21" if observed == "wrong_album" else "19"
+        return True
+
+    native = AsyncMock(side_effect=accept)
+    record = AsyncMock()
+    monkeypatch.setattr(coordinator, "send_play_deeplink", native)
+    monkeypatch.setattr(ws, "async_record_play", record)
+    conn = connection()
+    conn.user = SimpleNamespace(id="tester")
+    await ws.ws_play(hass, conn, {
+        "id": 13, "pair_id": PAIR_ID, "content_id": "42", "pt": "track", "release_id": "19",
+    })
+    native.assert_awaited_once_with(master.client, "staros://music?pid=19&pt=release&tid=42")
+    if observed == "both":
+        conn.send_error.assert_not_called()
+        record.assert_awaited_once_with(hass, "tester", URL, None)
+        assert stereo_player.replaceable_track_id(master, PAIR_ID) == "42"
+    else:
+        assert conn.send_error.call_args.args[1] == "stereo_play_unconfirmed"
+        record.assert_not_awaited()
+
+
+@pytest.mark.parametrize("release", ["", "12&tid=999", "xyz", " 12"])
+async def test_album_selection_validates_release_id(live, monkeypatch, release):
+    hass, _, _, _ = live
+    native = AsyncMock(return_value=True)
+    monkeypatch.setattr(coordinator, "send_play_deeplink", native)
+    conn = connection()
+    await ws.ws_play(hass, conn, {
+        "id": 14, "pair_id": PAIR_ID, "content_id": "42", "pt": "track", "release_id": release,
+    })
+    native.assert_not_awaited()
+    assert conn.send_error.call_args.args[1] == "invalid_args"
+
+
 @pytest.mark.parametrize("field", [b"", b',"playing":null', b',"playing":""', b',"playing":0'])
 async def test_track_without_boolean_playing_is_not_a_confirmed_pause(live, monkeypatch, field):
     hass, left, _, _ = live

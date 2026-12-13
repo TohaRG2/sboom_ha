@@ -63,7 +63,7 @@ from .lyrics_client import Lyrics
 from .lyrics_manager import LyricsManager
 from .play_history import async_get_play_history, listening_item
 from .raw_channel import RawChannel
-from .stereo import StereoPlaybackError, async_stereo_playback, stereo_command
+from .stereo import StereoPlaybackError, async_stereo_playback, pair_play_action, stereo_command
 
 # Event types для HA event bus.
 EVENT_TRACK_CHANGED = "sboom_track_changed"
@@ -545,11 +545,13 @@ class SboomCoordinator(DataUpdateCoordinator[dict[str, Any]]):
 
     @asynccontextmanager
     async def _playback_attempt(
-        self, pair_id: str | None, replace_track_id: str | None = None
+        self, pair_id: str | None, replace_track_id: str | None = None, *, resume: bool = False
     ) -> AsyncIterator[None]:
         """Record only a bounded outcome, never the requested content."""
         try:
-            async with async_stereo_playback(self, pair_id=pair_id, replace_track_id=replace_track_id):
+            async with async_stereo_playback(
+                self, pair_id=pair_id, replace_track_id=replace_track_id, resume=resume,
+            ):
                 yield
         except StereoPlaybackError:
             self.last_stereo_attempt = "guarded"
@@ -579,9 +581,15 @@ class SboomCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             raise RuntimeError("speaker unavailable")
         method = getattr(self.client, method_name)
         if action == "play":
-            async with self._playback_attempt(pair_id):
-                await method()
-                self._apply_optimistic_for(action, value)
+            mode = pair_play_action(self, pair_id) if pair_id else "play"
+            if mode == "playing":
+                return
+            async with self._playback_attempt(pair_id, resume=True):
+                if mode == "restart":
+                    await self.client.seek_to(0)
+                else:
+                    await method()
+                    self._apply_optimistic_for(action, value)
         else:
             with stereo_command(self, pair_id, action) if pair_id is not None else nullcontext():
                 if value_kind is None:

@@ -6,7 +6,10 @@ its existing coordinator; the shared playback guard remains authoritative.
 
 from __future__ import annotations
 
+import asyncio
+import re
 from collections.abc import Awaitable, Callable
+from contextlib import ExitStack
 from dataclasses import dataclass
 from time import monotonic
 from typing import Any
@@ -34,6 +37,7 @@ from .stereo import (
     verify_selection,
 )
 
+_TRACK_CONFIRM_TIMEOUT = 8.0
 _DATA_KEY = "sboom_ha_stereo_players"
 PAIR_DOMAIN = "sber_stereo_pair"
 
@@ -141,6 +145,7 @@ class StereoTarget:
             "replace_track_id": replaceable_track_id(self.route, self.pair_id),
             "control_track_id": control_track_id(self.route, self.pair_id),
             "shared_volume": True,
+            "can_skip_paused": True,
         }
 
     @property
@@ -148,6 +153,50 @@ class StereoTarget:
         # A follower's last poll can lag one interval behind the master.
         route = self.route
         return getattr(route.state, "volume_percent", None) if route.connected else None
+
+    async def async_play_catalog(
+        self, deeplink: str, replace_track_id: str | None, release_id: str | None = None,
+    ) -> bool:
+        """For a specific track, wait for both R2s instead of trusting a DEEPLINK ACK."""
+        match = re.fullmatch(r"staros://music\?tid=([0-9]+)&pt=track", deeplink)
+        route = self.command_route()
+        if not match:
+            return await route.async_play_deeplink(
+                deeplink, pair_id=self.pair_id, replace_track_id=replace_track_id,
+            )
+        track_id = match[1]
+        if release_id:
+            deeplink = f"staros://music?pid={release_id}&pt=release&tid={track_id}"
+        updated = asyncio.Event()
+        expected = resolve_stereo(route)
+        with ExitStack() as listeners:
+            for member in self.members:
+                listeners.callback(member.async_add_listener(updated.set))
+            started = monotonic()
+            accepted = await route.async_play_deeplink(
+                deeplink, pair_id=self.pair_id, replace_track_id=replace_track_id,
+            )
+            if not accepted:
+                return False
+            try:
+                async with asyncio.timeout(_TRACK_CONFIRM_TIMEOUT):
+                    while True:
+                        updated.clear()
+                        verify_selection(route, expected)
+                        if control_track_id(route, self.pair_id) == track_id and all(
+                            c.track.playing and (c.playback_updated_at or 0) > started
+                            and (not release_id or c.track.playlist_id == release_id)
+                            for c in self.members
+                        ):
+                            return True
+                        await updated.wait()
+            except TimeoutError:
+                raise StereoPlaybackError(
+                    "stereo_play_unconfirmed",
+                    "Команда принята, но обе колонки не подтвердили выбранный трек. "
+                    "Проверьте воспроизведение или выберите трек в альбоме.",
+                    {},
+                ) from None
 
     async def set_channel_volume(self, channel: str, value: int) -> None:
         if channel not in ("left", "right") or type(value) is not int or not 0 <= value <= 100:

@@ -94,7 +94,7 @@ class SboomControls extends LitElement {
       if (!this.state?.stereo?.shared_volume) return;
       if (action === "volume") {
         if (!Number.isInteger(value) || value < 0 || value > 100) return;
-      } else if (["prev", "next"].includes(action)) {
+      } else if (["prev", "next"].includes(action) && !this.state.stereo.can_skip_paused) {
         if (!this.state.stereo.replace_track_id) return;
       } else if (!this._fullControls) return;
       else if (!["mute", "unmute", "find_remote"].includes(action)) {
@@ -400,7 +400,8 @@ class SboomControls extends LitElement {
 
     const pairControls = this.state?.stereo?.shared_volume;
     const waiting = !!this.pairId && !this._controlTrack;
-    const canSkip = !this.pairId || !!this.state?.stereo?.replace_track_id;
+    const canSkip = !this.pairId || (this.state?.stereo?.can_skip_paused
+      ? !!this._controlTrack : !!this.state?.stereo?.replace_track_id);
     const showVolume = !this.pairId || (pairControls && Number.isFinite(this.state?.state?.volume_percent));
     return html`
       <div class="row">

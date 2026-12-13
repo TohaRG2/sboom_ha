@@ -347,6 +347,36 @@ test("Pair plays a selection in one click and ignores stale replacement IDs", as
   assert.equal(api.calls.length, 2);
 });
 
+test("Pair keeps the album when choosing a specific track in its track list", async () => {
+  const api = load();
+  const browse = Object.assign(api.view("browse"), {
+    pairId: id, currentTrackId: "77", stereo: { ...stereo, replace_track_id: "77" },
+  });
+  Object.defineProperty(browse, "_active", { value: { kind: "album", data: { id: "19" } } });
+  await browse._playTrack({ id: "42", title: "Test" });
+  assert.equal(api.calls[0].release_id, "19");
+  assert.equal(api.calls[0].content_id, "42");
+  assert.equal(api.calls[0].replace_track_id, "77");
+  browse._active.data = { id: "20", tracks: [{ id: "43" }] };
+  await browse._playTrack({ id: "43", title: "Single" });
+  assert.equal(api.calls[1].content_id, "43");
+  assert.ok(!("release_id" in api.calls[1]));
+});
+
+test("Paused skip pins the shared track and ignores stale controls", async () => {
+  const api = load();
+  const controls = Object.assign(api.view("controls"), { pairId: id, state: {
+    ...state, track: { track_id: "77", playing: false },
+    stereo: { ...stereo, shared_volume: true, control_track_id: "77", can_skip_paused: true, replace_track_id: null },
+  } });
+  await controls._command("next");
+  controls.state.track.track_id = "88";
+  await controls._command("prev");
+  assert.deepEqual(api.calls, [
+    { type: "sboom/command", action: "next", track_id: "77", pair_id: id },
+  ]);
+});
+
 test("Pair shows one shared volume and sends skip only while synchronized", async () => {
   const api = load();
   const controls = Object.assign(api.view("controls"), { pairId: id, state: {
