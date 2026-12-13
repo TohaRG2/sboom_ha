@@ -35,7 +35,7 @@ async def test_play_music_records_one_launch_for_multiple_targets(monkeypatch, u
     from sboom_ha.play_history import async_get_play_history
 
     coord = build_coordinator(track=make_track(), state=make_state())
-    monkeypatch.setattr(services, "_coords_from_call", lambda hass, call: [coord, coord])
+    monkeypatch.setattr(services, "_coords_from_call", lambda hass, call, **kw: [coord, coord])
     monkeypatch.setattr(coordinator_module, "send_play_deeplink", AsyncMock(return_value=True))
     call = ServiceCall(data={"url": "staros://music?tid=55&pt=track"})
     if user_id:
@@ -75,7 +75,7 @@ async def test_play_music_preserves_accepted_launch_before_later_target_failure(
 
     coord = build_coordinator(track=make_track(), state=make_state())
     other = build_coordinator(hass=coord.hass, entry=make_entry(entry_id="other", device_id="other"))
-    monkeypatch.setattr(services, "_coords_from_call", lambda hass, call: [coord, other])
+    monkeypatch.setattr(services, "_coords_from_call", lambda hass, call, **kw: [coord, other])
     monkeypatch.setattr(coordinator_module, "send_play_deeplink", AsyncMock(side_effect=[True, False]))
     call = ServiceCall(data={"url": "staros://music?tid=55&pt=track"})
     with pytest.raises(HomeAssistantError):

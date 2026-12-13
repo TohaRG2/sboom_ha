@@ -119,6 +119,25 @@ async def test_service_dispatches_once_when_both_members_selected(stereo_pair, m
     assert sent == [first.client.host]
 
 
+@pytest.mark.asyncio
+async def test_changed_membership_during_search_cannot_start_single_speaker(stereo_pair, monkeypatch):
+    first, second = stereo_pair
+    async def lookup(hass, data):
+        for speaker in stereo_pair:
+            speaker.device_state.stereo_pair_device = ""
+            speaker.device_state.stereo_pair_active = False
+            speaker.device_state.stereo_pair_channel = ""
+        return "staros://music?tid=42&pt=track"
+
+    native = AsyncMock(return_value=True)
+    monkeypatch.setattr(coordinator_module, "send_play_deeplink", native)
+    monkeypatch.setattr(services, "_coords_from_call", lambda *a, **k: [second, first])
+    monkeypatch.setattr(services, "_resolve_deeplink", lookup)
+    with pytest.raises(HomeAssistantError):
+        await services._handle_play_music(first.hass, ServiceCall(data={"query": "music"}))
+    native.assert_not_awaited()
+
+
 async def test_ws_and_service_concurrent_starts_send_only_one_request(stereo_pair, monkeypatch):
     first, second = stereo_pair
     sent = []

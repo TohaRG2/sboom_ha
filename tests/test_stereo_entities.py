@@ -125,9 +125,10 @@ async def test_virtual_controller_uses_one_playing_member_and_propagates_start_g
     right.async_execute = AsyncMock()
     assert entity.media_title == "Правый"
     await entity.async_media_pause()
-    await entity.async_set_volume_level(0.42)
+    with pytest.raises(HomeAssistantError, match="отдельную"):
+        await entity.async_set_volume_level(0.42)
     assert right.async_execute.await_args_list[0].args == ("pause",)
-    assert right.async_execute.await_args_list[1].args == ("volume", 42)
+    assert entity.volume_level is None
     left.async_execute.assert_not_awaited()
     right.async_execute.side_effect = HomeAssistantError("Партнёр уже воспроизводит")
     with pytest.raises(HomeAssistantError, match="Партнёр"):
@@ -137,7 +138,27 @@ async def test_virtual_controller_uses_one_playing_member_and_propagates_start_g
     left._set_connected(False)
     with pytest.raises(HomeAssistantError):
         await entity.async_media_play()
-    assert right.async_execute.await_count == 3
+    assert right.async_execute.await_count == 2
+
+
+@pytest.mark.asyncio
+async def test_pair_source_is_fresh_and_independent_of_owner():
+    from sboom_ha.stereo_player import metadata_source
+
+    hass, left, right = pair()
+    added = []
+    for member in (left, right):
+        await async_setup_entry(hass, member.entry, added.extend)
+    entity = added[-1]
+    assert entity._attr_device_info.identifiers == {("sber_stereo_pair", entity._pair_id)}
+    for active, empty in ((left, right), (right, left)):
+        empty.track = None
+        active.track = make_track(playing=True, title="Проверка")
+        active.playback_updated_at = 99
+        assert metadata_source([left, right], now=100) is active
+        assert metadata_source([left, right], now=1000) is None
+        assert entity.media_image_url is None
+        assert entity.media_title is None
 
 
 @pytest.mark.asyncio

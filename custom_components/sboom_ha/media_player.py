@@ -16,6 +16,7 @@ from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
 from ._entity_base import SboomEntity
+from .api import TrackInfo
 from .const import REPEAT_TO_CANONICAL
 from .coordinator import SboomCoordinator
 from .helpers import cover_url, provider_label
@@ -61,11 +62,20 @@ class SboomMediaPlayer(SboomEntity, MediaPlayerEntity):
         super().__init__(coordinator, entry)
         self._attr_unique_id = self._device_unique_prefix
 
+    @property
+    def _media_source(self) -> SboomCoordinator | None:
+        return self.coordinator
+
+    @property
+    def _media_track(self) -> TrackInfo | None:
+        source = self._media_source
+        return source.track if source else None
+
     # ─────────────────── state derivation ───────────────────
 
     @property
     def state(self) -> MediaPlayerState | None:
-        track = self.coordinator.track
+        track = self._media_track
         if track is None:
             return MediaPlayerState.IDLE
         return MediaPlayerState.PLAYING if track.playing else MediaPlayerState.PAUSED
@@ -84,39 +94,46 @@ class SboomMediaPlayer(SboomEntity, MediaPlayerEntity):
 
     @property
     def media_title(self) -> str | None:
-        return self.coordinator.track.title if self.coordinator.track else None
+        track = self._media_track
+        return track.title if track else None
 
     @property
     def media_artist(self) -> str | None:
-        if not self.coordinator.track:
+        track = self._media_track
+        if not track:
             return None
-        return ", ".join(self.coordinator.track.artists) or None
+        return ", ".join(track.artists) or None
 
     @property
     def media_album_name(self) -> str | None:
-        return self.coordinator.track.album if self.coordinator.track else None
+        track = self._media_track
+        return track.album if track else None
 
     @property
     def media_content_id(self) -> str | None:
-        return self.coordinator.track.track_id if self.coordinator.track else None
+        track = self._media_track
+        return track.track_id if track else None
 
     @property
     def media_channel(self) -> str | None:
         """Радиостанция (штатное поле HA для радио/ТВ-каналов)."""
-        return self.coordinator.track.station_name if self.coordinator.track else None
+        track = self._media_track
+        return track.station_name if track else None
 
     @property
     def media_content_type(self) -> str | None:
         # Без этого HA в more-info не выводит media_artist и фолбэкает на app_name.
-        return MediaType.MUSIC if self.coordinator.track else None
+        return MediaType.MUSIC if self._media_track else None
 
     @property
     def media_duration(self) -> int | None:
-        return self.coordinator.track.duration_sec if self.coordinator.track else None
+        track = self._media_track
+        return track.duration_sec if track else None
 
     @property
     def media_position(self) -> int | None:
-        return self.coordinator.track.position_sec if self.coordinator.track else None
+        track = self._media_track
+        return track.position_sec if track else None
 
     @property
     def media_position_updated_at(self) -> datetime | None:
@@ -125,7 +142,7 @@ class SboomMediaPlayer(SboomEntity, MediaPlayerEntity):
         Берём момент получения данных на стороне HA, а не timestamp часов
         колонки: рассинхрон часов ломал бы позицию во frontend.
         """
-        track = self.coordinator.track
+        track = self._media_track
         if not track:
             return None
         if track.received_ts is not None:
@@ -136,27 +153,30 @@ class SboomMediaPlayer(SboomEntity, MediaPlayerEntity):
 
     @property
     def app_name(self) -> str | None:
-        return provider_label(self.coordinator.track.provider) if self.coordinator.track else None
+        track = self._media_track
+        return provider_label(track.provider) if track else None
 
     @property
     def shuffle(self) -> bool | None:
-        return self.coordinator.track.shuffle if self.coordinator.track else None
+        track = self._media_track
+        return track.shuffle if track else None
 
     @property
     def repeat(self) -> RepeatMode | None:
-        if not self.coordinator.track or not self.coordinator.track.repeat:
+        track = self._media_track
+        if not track or not track.repeat:
             return None
         # Канон REPEAT_TO_CANONICAL совпадает со значениями RepeatMode.
-        canon = REPEAT_TO_CANONICAL.get(self.coordinator.track.repeat.lower(), "off")
+        canon = REPEAT_TO_CANONICAL.get(track.repeat.lower(), "off")
         return RepeatMode(canon)
 
     @property
     def media_image_url(self) -> str | None:
-        track = self.coordinator.track
-        if not track:
+        source = self._media_source
+        if not source or not source.track:
             return None
         # Каталог Zvuk → CDN по release_id; BT/радио → найденная по title+artist.
-        return cover_url(track) or self.coordinator.current_cover()
+        return cover_url(source.track) or source.current_cover()
 
     @property
     def media_image_remotely_accessible(self) -> bool:
@@ -167,7 +187,7 @@ class SboomMediaPlayer(SboomEntity, MediaPlayerEntity):
     def extra_state_attributes(self) -> dict[str, object]:
         """Контекст трека и общая read-only топология стереопары."""
         attrs: dict[str, object] = stereo_attributes(self.coordinator)
-        t = self.coordinator.track
+        t = self._media_track
         if t is None:
             return attrs
         for key, value in (

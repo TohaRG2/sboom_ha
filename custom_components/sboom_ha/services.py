@@ -27,6 +27,7 @@ from .const import BT_CMD_CONNECT, BT_CMD_DISCONNECT, BT_CMD_REMOVE, DOMAIN, OPT
 from .coordinator import SboomCoordinator
 from .play_history import async_record_play
 from .stereo import resolve_stereo
+from .stereo_player import PAIR_DOMAIN, StereoTarget, stereo_registry
 from .zvuk_client import ZvukClient
 
 _LOGGER = logging.getLogger(__name__)
@@ -91,7 +92,8 @@ def _loaded_coordinators(hass: HomeAssistant) -> dict[str, SboomCoordinator]:
 
 
 def _coords_from_call(
-    hass: HomeAssistant, call: ServiceCall, *, no_match_key: str = "no_loaded_speakers"
+    hass: HomeAssistant, call: ServiceCall, *, no_match_key: str = "no_loaded_speakers",
+    allow_pairs: bool = False,
 ) -> list[SboomCoordinator]:
     """Извлечь все SboomCoordinator'ы, на которые таргетится service-call.
 
@@ -105,7 +107,7 @@ def _coords_from_call(
 
     all_coords = _loaded_coordinators(hass)
 
-    if not device_ids:
+    if "device_id" not in call.data:
         selected = list(all_coords.values())
     else:
         device_reg = dr.async_get(hass)
@@ -113,7 +115,18 @@ def _coords_from_call(
         for did in device_ids:
             device = device_reg.async_get(did)
             if not device:
+                raise ServiceValidationError(translation_domain=DOMAIN, translation_key=no_match_key)
+            pair_ids = [uid for domain, uid in getattr(device, "identifiers", ()) if domain == PAIR_DOMAIN]
+            if pair_ids:
+                if not allow_pairs or len(pair_ids) != 1:
+                    raise ServiceValidationError("Для этой команды выберите физическую колонку.")
+                target = stereo_registry(hass).resolve_target(pair_ids[0])
+                if not target:
+                    raise ServiceValidationError("Состав стереопары не подтверждён.")
+                selected.extend(target.members)
                 continue
+            if not any(eid in all_coords for eid in device.config_entries):
+                raise ServiceValidationError(translation_domain=DOMAIN, translation_key=no_match_key)
             for entry_id in device.config_entries:
                 if entry_id in all_coords:
                     selected.append(all_coords[entry_id])
@@ -183,21 +196,38 @@ async def _resolve_deeplink(hass: HomeAssistant, data: dict) -> str:
     )
 
 
+def _play_targets(coords: list[SboomCoordinator]) -> list[SboomCoordinator | StereoTarget]:
+    """Collapse P, L+R and repeated IDs before any network request."""
+    selected = {c.entry.entry_id: c for c in coords}
+    targets: list[SboomCoordinator | StereoTarget] = []
+    seen = set()
+    for entry_id, coord in selected.items():
+        if entry_id in seen:
+            continue
+        pair = resolve_stereo(coord)
+        if pair.status == "confirmed" and pair.pair_key and set(pair.members) <= selected.keys():
+            members = sorted((selected[eid] for eid in pair.members), key=lambda c: resolve_stereo(c).device_id)
+            targets.append(StereoTarget(pair.pair_key, members))
+            seen.update(pair.members)
+        else:
+            targets.append(coord)
+    return targets
+
+
 async def _handle_play_music(hass: HomeAssistant, call: ServiceCall) -> None:
+    targets = _play_targets(_coords_from_call(hass, call, allow_pairs=True))
     deeplink = await _resolve_deeplink(hass, call.data)
     recorded = False
-    dispatched: set[tuple[str, ...]] = set()
-    for coord in _coords_from_call(hass, call):
-        pair = resolve_stereo(coord)
-        target_key = (
-            ("pair", *pair.pair_key)
-            if pair.status == "confirmed" and pair.pair_key
-            else ("entry", coord.entry.entry_id)
-        )
-        if target_key in dispatched:
-            continue
+    for target in targets:
+        group = isinstance(target, StereoTarget)
+        coord = target.command_route() if group else target
+        if group and any(_loaded_coordinators(hass).get(c.entry.entry_id) is not c for c in target.members):
+            raise ServiceValidationError("Состав стереопары изменился. Обновите список устройств.")
         try:
-            accepted = await coord.async_play_deeplink(deeplink)
+            if group:
+                accepted = await coord.async_play_deeplink(deeplink, pair_id=target.pair_id)
+            else:
+                accepted = await coord.async_play_deeplink(deeplink)
         except (RuntimeError, TimeoutError, ConnectionError, OSError) as exc:
             raise HomeAssistantError(
                 f"колонка {coord.client.host} недоступна для play_music: {exc}"
@@ -206,7 +236,6 @@ async def _handle_play_music(hass: HomeAssistant, call: ServiceCall) -> None:
             raise ServiceValidationError(
                 f"колонка отклонила deeplink: {deeplink}"
             )
-        dispatched.add(target_key)
         if not recorded:
             context = getattr(call, "context", None)
             await async_record_play(hass, getattr(context, "user_id", None), deeplink)

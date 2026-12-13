@@ -6,27 +6,127 @@ its existing coordinator; the shared playback guard remains authoritative.
 
 from __future__ import annotations
 
-import hashlib
-import json
 from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
+from time import monotonic
+from typing import Any
 
+from homeassistant.components.media_player import MediaPlayerEntityFeature
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.exceptions import HomeAssistantError
+from homeassistant.helpers.device_registry import DeviceInfo
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
 from .coordinator import SboomCoordinator
 from .media_player import SboomMediaPlayer
-from .stereo import resolve_stereo
+from .stereo import (
+    StereoPlaybackError,
+    _playback_stale,
+    pair_digest,
+    pair_route_error,
+    pair_start_error,
+    resolve_stereo,
+    stereo_attributes,
+)
 
 _DATA_KEY = "sboom_ha_stereo_players"
+PAIR_DOMAIN = "sber_stereo_pair"
+
+
+def _role(coord: SboomCoordinator) -> str:
+    return str(getattr(coord.device_state, "multiroom_mode", "")).upper()
+
+
+def _active(coord: SboomCoordinator) -> bool:
+    return bool(coord.track and (coord.track.playing or coord.track.buffering))
+
+
+def metadata_source(
+    members: list[SboomCoordinator], *, now: float
+) -> SboomCoordinator | None:
+    """Choose one fresh report, without combining metadata from different tracks."""
+    fresh = [
+        coord for coord in members
+        if coord.connected and coord.track and not _playback_stale(coord, now)
+    ]
+    playing = [coord for coord in fresh if _active(coord)]
+    if len({c.track.track_id for c in playing if c.track.track_id}) > 1:
+        return None
+    return max(playing or fresh, key=lambda c: _role(c) == "MASTER", default=None)
+
+
+@dataclass(frozen=True)
+class StereoTarget:
+    """A snapshot of two physical entries. The coordinator revalidates it under lock."""
+
+    key: tuple[str, str]
+    members: list[SboomCoordinator]
+
+    @property
+    def pair_id(self) -> str:
+        return pair_digest(self.key)
+
+    @property
+    def source(self) -> SboomCoordinator | None:
+        return metadata_source(self.members, now=monotonic())
+
+    @property
+    def route(self) -> SboomCoordinator:
+        # Either R2 can become MASTER from NONE/NONE. Ties use stable serial order.
+        return max(self.members, key=lambda c: (
+            _role(c) == "MASTER", _role(c) != "SLAVE", _active(c),
+        ))
+
+    def command_route(self) -> SboomCoordinator:
+        route = self.route
+        partner = next(c for c in self.members if c is not route)
+        if error := pair_route_error(route, partner):
+            route.last_stereo_attempt = "guarded"
+            raise error
+        if not all(c.connected for c in self.members):
+            raise StereoPlaybackError("stereo_partner_offline", "Одна из колонок недоступна.", {})
+        return route
+
+    def describe(self) -> dict[str, Any]:
+        error = pair_start_error(self.route)
+        return {
+            "pair_id": self.pair_id,
+            "name": "Стереопара",
+            "members": [
+                {"entry_id": c.entry.entry_id, "channel": resolve_stereo(c).channel}
+                for c in self.members
+            ],
+            "can_start": error is None,
+            "block_code": error.code if error else None,
+            "block_reason": error.reason if error else None,
+        }
+
+    def attributes(self) -> dict[str, Any]:
+        info = self.describe()
+        return {
+            **stereo_attributes(self.route),
+            "stereo_pair_channel": None,
+            "stereo_pair_device": None,
+            "stereo_partner_entry_id": None,
+            "stereo_partner_entity_id": None,
+            "members": info["members"],
+            "stereo_playback_blocked": not info["can_start"],
+            "stereo_playback_block_code": info["block_code"],
+            "stereo_playback_block_reason": info["block_reason"],
+        }
+
+
+def stereo_registry(hass: HomeAssistant) -> StereoPlayerRegistry:
+    return hass.data.setdefault(_DATA_KEY, StereoPlayerRegistry())
 
 
 class SboomStereoPlayer(SboomMediaPlayer):
-    """One-target view of a confirmed pair; disabled until beta opt-in."""
+    """Optional controller for a confirmed pair using its existing connections."""
 
     _attr_name = "Стереопара (beta)"
     _attr_entity_registry_enabled_default = False
     _attr_icon = "mdi:speaker-multiple"
+    _attr_supported_features = MediaPlayerEntityFeature.PLAY | MediaPlayerEntityFeature.PAUSE
 
     def __init__(self, registry: StereoPlayerRegistry, key: tuple[str, str], owner: str) -> None:
         self._registry = registry
@@ -35,33 +135,43 @@ class SboomStereoPlayer(SboomMediaPlayer):
         self._attached = False
         coordinator = registry.coordinators[owner]
         super().__init__(coordinator, coordinator.entry)
-        digest = hashlib.sha256(json.dumps(key).encode()).hexdigest()[:24]
-        self._attr_unique_id = f"sboom_ha_stereo_{digest}"
+        self._pair_id = pair_digest(key)
+        self._attr_unique_id = f"sboom_ha_stereo_{self._pair_id}"
+        self._attr_device_info = DeviceInfo(
+            identifiers={(PAIR_DOMAIN, self._pair_id)},
+            name="Стереопара", manufacturer="SberDevices", model="SberBoom",
+        )
 
     @property
-    def coordinator(self) -> SboomCoordinator:
-        """Prefer the playing member, otherwise stable native-ID order.
+    def _target(self) -> StereoTarget | None:
+        return self._registry.resolve_target(self._pair_id)
 
-        This selects a command destination, not a native playback leader.
-        """
-        members = self._registry.members(self._stereo_pair_key)
-        for coord in members:
-            if coord.track and (coord.track.playing or coord.track.buffering):
-                return coord
-        return members[0] if members else self._initial_coordinator
+    @property
+    def _media_source(self) -> SboomCoordinator | None:
+        return target.source if (target := self._target) else None
 
-    @coordinator.setter
-    def coordinator(self, coordinator: SboomCoordinator) -> None:
-        self._initial_coordinator = coordinator
+    @property
+    def volume_level(self) -> None:
+        return None
+
+    @property
+    def is_volume_muted(self) -> None:
+        return None
+
+    @property
+    def extra_state_attributes(self) -> dict[str, Any]:
+        target = self._target
+        if not target:
+            return {"pair_id": self._pair_id, "stereo_pair_status": "unavailable"}
+        return {**super().extra_state_attributes, **target.attributes(), "pair_id": self._pair_id}
 
     @property
     def available(self) -> bool:
-        members = self._registry.members(self._stereo_pair_key)
-        return len(members) == 2 and all(coord.connected for coord in members)
+        target = self._target
+        return bool(target and all(c.connected for c in target.members))
 
     async def async_added_to_hass(self) -> None:
-        # The registry already listens to both members, including before this
-        # optional entity is enabled. Do not add a third coordinator listener.
+        # The registry already listens to both members, including before opt-in.
         self._attached = True
         self.async_on_remove(self._detach)
 
@@ -70,13 +180,22 @@ class SboomStereoPlayer(SboomMediaPlayer):
         self._attached = False
 
     async def _run_command(self, coro: Awaitable[None], *, action: str) -> None:
-        if not self.available:
-            # Inherited controls construct coroutine before dispatch. Close it
-            # without executing if topology ceased to be confirmed meanwhile.
-            if hasattr(coro, "close"):
-                coro.close()
-            raise HomeAssistantError("Стереопара недоступна: проверьте обе колонки и состав пары.")
-        await super()._run_command(coro, action=action)
+        # Inherited controls would otherwise address the HA registry owner.
+        if hasattr(coro, "close"):
+            coro.close()
+        raise HomeAssistantError("Выберите отдельную колонку для этой команды.")
+
+    async def _pair_command(self, action: str) -> None:
+        if not (target := self._target):
+            raise HomeAssistantError("Стереопара недоступна. Проверьте состав пары.")
+        route = target.command_route()
+        await super()._run_command(route.async_execute(action, pair_id=self._pair_id), action=action)
+
+    async def async_media_play(self) -> None:
+        await self._pair_command("play")
+
+    async def async_media_pause(self) -> None:
+        await self._pair_command("pause")
 
 
 class StereoPlayerRegistry:
@@ -87,6 +206,27 @@ class StereoPlayerRegistry:
         self._add_entities: dict[str, AddEntitiesCallback] = {}
         self._unsubscribers: dict[str, Callable[[], None]] = {}
         self._entities: dict[tuple[str, str], SboomStereoPlayer] = {}
+        self._topology: tuple = ()
+        self._watchers: set[Callable[[], None]] = set()
+
+    def watch(self, listener: Callable[[], None]) -> Callable[[], None]:
+        self._watchers.add(listener)
+        return lambda: self._watchers.discard(listener)
+
+    def targets(self) -> list[StereoTarget]:
+        groups: dict[tuple[str, str], list[SboomCoordinator]] = {}
+        for coord in self.coordinators.values():
+            info = resolve_stereo(coord)
+            if info.status == "confirmed" and info.pair_key:
+                groups.setdefault(info.pair_key, []).append(coord)
+        return [
+            StereoTarget(key, sorted(coords, key=lambda c: resolve_stereo(c).device_id))
+            for key, coords in groups.items() if len(coords) == 2
+        ]
+
+    def resolve_target(self, pair_id: str) -> StereoTarget | None:
+        matches = [target for target in self.targets() if target.pair_id == pair_id]
+        return matches[0] if len(matches) == 1 else None
 
     @callback
     def attach(self, coordinator: SboomCoordinator, add_entities: AddEntitiesCallback) -> None:
@@ -96,45 +236,44 @@ class StereoPlayerRegistry:
         self.coordinators[entry_id] = coordinator
         self._add_entities[entry_id] = add_entities
         self._unsubscribers[entry_id] = coordinator.async_add_listener(self.refresh)
-        coordinator.entry.async_on_unload(lambda: self.detach(entry_id))
+        coordinator.entry.async_on_unload(lambda: self.detach(entry_id, coordinator))
         self.refresh()
-
-    def members(self, key: tuple[str, str]) -> list[SboomCoordinator]:
-        members = []
-        for coord in self.coordinators.values():
-            info = resolve_stereo(coord)
-            if info.status == "confirmed" and info.pair_key == key:
-                members.append((info.device_id, coord))
-        return [coord for _, coord in sorted(members, key=lambda member: member[0])]
 
     @callback
     def refresh(self) -> None:
-        for coord in tuple(self.coordinators.values()):
-            info = resolve_stereo(coord)
-            if info.status != "confirmed" or info.pair_key is None:
+        targets = self.targets()
+        topology = (
+            tuple(self.coordinators),
+            tuple((t.key, tuple((c.entry.entry_id, resolve_stereo(c).channel) for c in t.members))
+                  for t in targets),
+        )
+        if self._topology != topology:
+            self._topology = topology
+            for watcher in tuple(self._watchers):
+                watcher()
+        for target in targets:
+            if target.key in self._entities:
                 continue
-            members = self.members(info.pair_key)
-            if len(members) != 2 or info.pair_key in self._entities:
-                continue
-            owner = members[0].entry.entry_id
-            entity = SboomStereoPlayer(self, info.pair_key, owner)
-            self._entities[info.pair_key] = entity
+            owner = target.members[0].entry.entry_id
+            entity = SboomStereoPlayer(self, target.key, owner)
+            self._entities[target.key] = entity
             self._add_entities[owner]([entity])
         for entity in self._entities.values():
             if entity._attached:
                 entity.async_write_ha_state()
 
     @callback
-    def detach(self, entry_id: str) -> None:
+    def detach(self, entry_id: str, expected: SboomCoordinator | None = None) -> None:
+        if expected is not None and self.coordinators.get(entry_id) is not expected:
+            return
         if unsubscribe := self._unsubscribers.pop(entry_id, None):
             unsubscribe()
         self.coordinators.pop(entry_id, None)
         self._add_entities.pop(entry_id, None)
         for key, entity in tuple(self._entities.items()):
-            if entity._attached:
-                entity.async_write_ha_state()
             if entity._owner_entry_id == entry_id:
                 self._entities.pop(key)
+        self.refresh()
 
 
 @callback
@@ -144,5 +283,4 @@ def async_register_stereo_players(
     add_entities: AddEntitiesCallback,
 ) -> None:
     """Attach one entry's existing coordinator to shared pair discovery."""
-    registry = hass.data.setdefault(_DATA_KEY, StereoPlayerRegistry())
-    registry.attach(coordinator, add_entities)
+    stereo_registry(hass).attach(coordinator, add_entities)
