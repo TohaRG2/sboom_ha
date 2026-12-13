@@ -3,16 +3,19 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import json
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
+from ipaddress import ip_address
 from time import monotonic
 from typing import TYPE_CHECKING, Any
 
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import entity_registry as er
 
-from .const import DOMAIN
+from .const import CONF_DEVICE_ID, CONF_DEVICE_MODEL, CONF_HOST, DOMAIN
 from .helpers import sber_device_id
 
 if TYPE_CHECKING:
@@ -41,6 +44,8 @@ class StereoPairInfo:
     channel: str | None
     members: tuple[str, ...]
     pair_key: tuple[str, str] | None
+    peer_format: str = "unknown"
+    match_count: int = 0
 
 
 class StereoPlaybackError(HomeAssistantError):
@@ -63,6 +68,28 @@ class _PairPlayback:
 def _text(value: Any) -> str | None:
     """Keep IDs literal; neither bools nor whitespace are native identities."""
     return value if isinstance(value, str) and value.strip() else None
+
+
+def pair_digest(key: tuple[str, str]) -> str:
+    """Keep beta IDs stable across changes to channels, roles and setup order."""
+    return hashlib.sha256(json.dumps(sorted(key)).encode("utf-8")).hexdigest()[:24]
+
+
+def _native_id(entry: Any) -> str | None:
+    """A legacy registry key may be a host, but it is never a stereo identity."""
+    serial = _text(entry.data.get(CONF_DEVICE_ID))
+    if not serial:
+        return None
+    serial = serial.strip()
+    if serial == entry.data.get(CONF_HOST):
+        return None
+    if ":" not in serial and "." not in serial:
+        return serial
+    try:
+        ip_address(serial)
+    except ValueError:
+        return serial
+    return None
 
 
 def _raw_peer(coord: SboomCoordinator | None) -> Any:
@@ -92,7 +119,9 @@ def _observed_peers(coord: SboomCoordinator, entries: list[Any]) -> dict[str, st
         raw_peer = getattr(state, "stereo_pair_device", None)
         peer = _text(raw_peer)
         present = getattr(state, "stereo_fields_present", None)
-        if identity and peer:
+        if present and "invalid_stereo_pair_device" in present:
+            continue
+        if peer:
             cache[entry.entry_id] = (identity, peer)
         elif raw_peer in (None, "") and (present is None or "stereo_pair_device" in present):
             cache.pop(entry.entry_id, None)
@@ -106,96 +135,97 @@ def _invalid_state(coord: SboomCoordinator | None) -> bool:
 
 
 def resolve_stereo(coord: SboomCoordinator) -> StereoPairInfo:
-    """Resolve only explicit native IDs, including inbound one-sided references."""
-    entry = coord.entry
-    device_id = _text(sber_device_id(entry))
+    """Match complete native references in both directions, including one-sided claims."""
+    own = coord.entry.entry_id
     state = coord.device_state
     channel = _text(getattr(state, "stereo_pair_channel", None))
     raw_peer = _raw_peer(coord)
-    entries = list(coord.hass.config_entries.async_entries(DOMAIN))
-    if not any(item.entry_id == entry.entry_id for item in entries):
-        entries.append(entry)
-    observed_peers = _observed_peers(coord, entries)
-    peer_id = _text(raw_peer) or observed_peers.get(entry.entry_id)
-    by_id: dict[str, list[Any]] = {}
-    for item in entries:
-        identity = _text(sber_device_id(item))
-        if identity:
-            by_id.setdefault(identity, []).append(item)
+    entries = {item.entry_id: item for item in coord.hass.config_entries.async_entries(DOMAIN)}
+    entries.setdefault(own, coord.entry)
+    identities = {eid: _native_id(item) for eid, item in entries.items()}
+    device_id = identities[own]
 
-    def inbound(identity: str | None) -> list[Any]:
-        return [
-            item
-            for item in entries
-            if identity is not None
-            and observed_peers.get(item.entry_id) == identity
-            and _text(sber_device_id(item)) != identity
-        ]
+    # Build aliases from the target entry. Neither splitting nor suffix matching
+    # can distinguish opaque IDs, models with underscores or colliding aliases.
+    aliases: dict[str, set[str]] = {}
+    for eid, serial in identities.items():
+        if serial:
+            aliases.setdefault(serial, set()).add(eid)
+            model = _text(entries[eid].data.get(CONF_DEVICE_MODEL))
+            if model:
+                aliases.setdefault(f"{model}_{serial}", set()).add(eid)
 
-    claims = inbound(device_id)
-    peer_entry = None
-    if peer_id and len(by_id.get(peer_id, [])) == 1:
-        peer_entry = by_id[peer_id][0]
-    elif peer_id is None and len(claims) == 1:
-        peer_entry = claims[0]
-        peer_id = _text(sber_device_id(peer_entry))
-    partner = getattr(peer_entry, "runtime_data", None)
-    members = (
-        tuple(sorted({entry.entry_id, peer_entry.entry_id})) if peer_entry else (entry.entry_id,)
-    )
+    observed = _observed_peers(coord, list(entries.values()))
+    if peer := _text(raw_peer):
+        observed[own] = peer
+    inbound: dict[str, set[str]] = {eid: set() for eid in entries}
+    for source, reference in observed.items():
+        for target in aliases.get(reference, ()):
+            inbound[target].add(source)
+
+    reference = observed.get(own)
+    matches = aliases.get(reference, set()) if reference else set()
+    claims = inbound[own]
+    peer_entry_id = None
+    if len(matches) == 1:
+        peer_entry_id = next(iter(matches))
+    elif not reference and len(claims) == 1:
+        peer_entry_id = next(iter(claims))
+    peer_id = identities[peer_entry_id] if peer_entry_id else None
+    partner = getattr(entries[peer_entry_id], "runtime_data", None) if peer_entry_id else None
+    members = tuple(sorted({own, peer_entry_id})) if peer_entry_id else (own,)
     pair_key = (
         tuple(sorted((device_id, peer_id)))
         if device_id and peer_id and device_id != peer_id
         else None
     )
+    peer_format = "unknown"
+    if _text(raw_peer) and len(matches) == 1:
+        peer_format = "bare" if raw_peer == peer_id else "model_serial"
 
     def result(status: str) -> StereoPairInfo:
         return StereoPairInfo(
             status,
             device_id,
-            peer_id,
+            peer_id or (reference if not matches else None),
             partner,
             channel,
             () if status == "unpaired" else members,
             pair_key,
+            peer_format,
+            len(matches) if _text(raw_peer) else 0,
         )
 
-    if _invalid_state(coord):
+    if _invalid_state(coord) or (raw_peer not in (None, "") and not _text(raw_peer)):
         return result("conflict")
-    if raw_peer is not None and raw_peer != "" and _text(raw_peer) is None:
-        return result("conflict")
-    if peer_id is None and not claims:
+    if not reference and not claims:
         configured = getattr(state, "stereo_pair_active", None) is True or channel is not None
         return result("incomplete" if configured else "unpaired")
-    if device_id is None:
+    if not device_id:
         return result("unresolved")
-    if peer_id == device_id or len(by_id.get(device_id, [])) != 1:
+    if own in matches or len(matches) > 1 or len(aliases[device_id]) > 1:
         return result("conflict")
-    if peer_id and len(by_id.get(peer_id, [])) > 1:
+    # Any third speaker claiming either endpoint invalidates both directions.
+    if claims - {peer_entry_id}:
         return result("conflict")
-    # A third speaker claiming either member makes an otherwise reciprocal pair ambiguous.
-    if any(item.entry_id != getattr(peer_entry, "entry_id", None) for item in claims):
-        return result("conflict")
-    if any(item.entry_id != entry.entry_id for item in inbound(peer_id)):
-        return result("conflict")
-    if peer_entry is None or partner is None:
+    if not peer_entry_id or not peer_id:
         return result("unresolved")
-    if _invalid_state(partner):
+    if inbound[peer_entry_id] - {own} or len(aliases[peer_id]) > 1:
         return result("conflict")
+    if partner is None:
+        return result("unresolved")
     partner_raw = _raw_peer(partner)
-    if partner_raw is not None and partner_raw != "" and _text(partner_raw) is None:
+    if _invalid_state(partner) or (
+        partner_raw not in (None, "") and aliases.get(_text(partner_raw) or "") != {own}
+    ):
         return result("conflict")
-    if _text(partner_raw) not in (None, device_id):
-        return result("conflict")
-    if _text(raw_peer) is None or _text(partner_raw) is None:
+    # Cached claims keep the guard closed across reloading, but cannot confirm a pair.
+    if not _text(raw_peer) or not _text(partner_raw):
         return result("incomplete")
     partner_channel = _text(getattr(partner.device_state, "stereo_pair_channel", None))
-    # Native JSON enums are not proven. Only recognize literal L/R, not guessed numbers.
-    if channel and partner_channel:
-        known = {"left", "right"}
-        if channel.casefold() in known and partner_channel.casefold() in known:
-            if channel.casefold() == partner_channel.casefold():
-                return result("conflict")
+    if channel and partner_channel and channel.casefold() in {"left", "right"}:
+        if channel.casefold() == partner_channel.casefold():
+            return result("conflict")
     return result("confirmed")
 
 
@@ -238,15 +268,89 @@ def _stale(coord: SboomCoordinator, now: float) -> bool:
     return updated is not None and now - updated > _freshness_limit(coord)
 
 
-def _playback_error(coord: SboomCoordinator, info: StereoPairInfo) -> StereoPlaybackError | None:
-    if info.status == "unpaired":
+def _playback_stale(coord: SboomCoordinator, now: float) -> bool:
+    updated = getattr(coord, "playback_updated_at", None)
+    if updated is None:
+        updated = getattr(coord.track, "received_monotonic", None)
+    return updated is not None and now - updated > _freshness_limit(coord)
+
+
+def pair_route_error(
+    coord: SboomCoordinator, partner: SboomCoordinator
+) -> StereoPlaybackError | None:
+    """Validate a single endpoint for a confirmed pair, independent of start/stop."""
+    now = monotonic()
+
+    def active_track(member: SboomCoordinator) -> str | None:
+        track = member.track
+        if (
+            member.connected
+            and track is not None
+            and (track.playing or track.buffering)
+            and not _stale(member, now)
+            and not _playback_stale(member, now)
+        ):
+            return _text(track.track_id)
         return None
+
+    own_track, other_track = active_track(coord), active_track(partner)
+    own, other = coord.device_state, partner.device_state
+    own_mode = (_text(getattr(own, "multiroom_mode", None)) or "").upper()
+    other_mode = (_text(getattr(other, "multiroom_mode", None)) or "").upper()
+    details = {"status": "confirmed", "partner_entry_id": partner.entry.entry_id}
+    if (own_mode == other_mode and own_mode in {"MASTER", "SLAVE"}) or (
+        own_track and other_track and own_track != other_track
+    ):
+        return StereoPlaybackError(
+            "stereo_pair_conflict",
+            "У колонок стереопары несовместимые роли или разные активные треки.",
+            details,
+        )
+    if (
+        getattr(own, "stereo_pair_active", None) is False
+        or getattr(other, "stereo_pair_active", None) is False
+        or own_mode == "SLAVE"
+        or other_mode == "MASTER"
+    ):
+        return StereoPlaybackError(
+            "stereo_route_unknown",
+            "Выбранная колонка не может принять команду стереопары. Обновите состояние пары.",
+            details,
+        )
+    return None
+
+
+def _playback_error(
+    coord: SboomCoordinator,
+    info: StereoPairInfo,
+    *,
+    pair_target: bool = False,
+    pair_id: str | None = None,
+) -> StereoPlaybackError | None:
     details = {
         "status": info.status,
         "partner_entry_id": getattr(getattr(info.partner, "entry", None), "entry_id", None),
         "partner_device_id": info.partner_device_id,
     }
+    if pair_target and (
+        info.status != "confirmed"
+        or info.pair_key is None
+        or (pair_id is not None and pair_digest(info.pair_key) != pair_id)
+        or getattr(
+            coord.hass.config_entries.async_get_entry(coord.entry.entry_id), "runtime_data", None
+        )
+        is not coord
+    ):
+        return StereoPlaybackError(
+            "stereo_pair_conflict",
+            "Состав выбранной стереопары изменился или не подтверждён. Обновите список устройств.",
+            details,
+        )
+    if info.status == "unpaired":
+        return None
     partner = info.partner
+    if pair_target and partner is not None and (error := pair_route_error(coord, partner)):
+        return error
     track = getattr(partner, "track", None)
     if (
         partner
@@ -277,28 +381,54 @@ def _playback_error(coord: SboomCoordinator, info: StereoPairInfo) -> StereoPlay
             "Состояние воспроизведения другой колонки стереопары ещё неизвестно. Дождитесь получения метаданных.",
             details,
         )
+    if not getattr(coord, "connected", False):
+        return StereoPlaybackError(
+            "stereo_member_offline",
+            "Выбранная колонка стереопары недоступна. Подключите её перед запуском.",
+            details,
+        )
+    if coord.track is None:
+        return StereoPlaybackError(
+            "stereo_member_unknown",
+            "Дождитесь получения метаданных выбранной колонки стереопары.",
+            details,
+        )
+    if pair_target and (coord.track.playing or coord.track.buffering):
+        return StereoPlaybackError(
+            "stereo_member_busy",
+            "В стереопаре уже воспроизводится или загружается музыка. Сначала приостановите её.",
+            details,
+        )
     now = monotonic()
-    metadata_at = getattr(partner, "playback_updated_at", None)
-    if metadata_at is None:
-        metadata_at = getattr(track, "received_monotonic", None)
-    if (
-        _stale(coord, now)
-        or _stale(partner, now)
-        or (metadata_at is not None and now - metadata_at > _freshness_limit(partner))
-    ):
+    if _stale(coord, now) or _stale(partner, now) or _playback_stale(partner, now):
         return StereoPlaybackError(
             "stereo_partner_stale",
             "Данные стереопары устарели. Дождитесь обновления состояния обеих колонок.",
             details,
         )
+    if _playback_stale(coord, now):
+        return StereoPlaybackError(
+            "stereo_member_stale",
+            "Данные выбранной колонки стереопары устарели. Дождитесь обновления.",
+            details,
+        )
     playback = coord.hass.data.get(_PLAYBACK_DATA, {}).get(info.pair_key)
-    if playback and playback.owner != coord.entry.entry_id and playback.reserved_until > now:
+    if (
+        playback
+        and (pair_target or playback.owner != coord.entry.entry_id)
+        and playback.reserved_until > now
+    ):
         return StereoPlaybackError(
             "stereo_partner_reserved",
-            "На другой колонке стереопары уже запускается музыка. Дождитесь обновления состояния.",
+            "В стереопаре уже запускается музыка. Дождитесь обновления состояния.",
             details,
         )
     return None
+
+
+def pair_start_error(coord: SboomCoordinator) -> StereoPlaybackError | None:
+    """Apply the same checks as a logical pair start, without reserving the pair."""
+    return _playback_error(coord, resolve_stereo(coord), pair_target=True)
 
 
 def stereo_attributes(coord: SboomCoordinator) -> dict[str, Any]:
@@ -325,14 +455,21 @@ def stereo_attributes(coord: SboomCoordinator) -> dict[str, Any]:
         ],
         "stereo_pair_entry_ids": list(info.members),
         "stereo_playback_blocked": error is not None,
+        "stereo_playback_block_code": error.code if error else None,
         "stereo_playback_block_reason": error.reason if error else None,
     }
 
 
 @asynccontextmanager
-async def async_stereo_playback(coord: SboomCoordinator) -> AsyncIterator[None]:
+async def async_stereo_playback(
+    coord: SboomCoordinator, *, pair_id: str | None = None
+) -> AsyncIterator[None]:
     """Serialize paired native commands and reserve successful starts until metadata arrives."""
     info = resolve_stereo(coord)
+    if pair_id is not None:
+        error = _playback_error(coord, info, pair_target=True, pair_id=pair_id)
+        if error:
+            raise error
     if info.status == "unpaired":
         yield
         return
@@ -347,10 +484,10 @@ async def async_stereo_playback(coord: SboomCoordinator) -> AsyncIterator[None]:
     async with playback.lock:
         # The peer may have changed state while this request waited for a native command.
         current = resolve_stereo(coord)
-        error = _playback_error(coord, current)
+        error = _playback_error(coord, current, pair_target=pair_id is not None, pair_id=pair_id)
         if error:
             raise error
-        if current.pair_key != info.pair_key:
+        if current.pair_key != info.pair_key or current.partner is not info.partner:
             raise StereoPlaybackError(
                 "stereo_pair_conflict",
                 "Состав стереопары изменился во время запуска. Повторите команду после обновления состояния.",

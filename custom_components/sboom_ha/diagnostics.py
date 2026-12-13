@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import hashlib
 from dataclasses import asdict, is_dataclass
+from time import monotonic
 from typing import Any
 
 from homeassistant.components.diagnostics import async_redact_data
@@ -31,6 +32,12 @@ TO_REDACT = {
     "pin_access_token",
     "client_id",
     "device_id",
+    "device_name",
+    "title",  # Includes track text and auto-generated config titles with a host.
+    "artists",
+    "album",
+    "station_name",
+    "playlist_title",
     "host",
     "client_host",  # coordinator snapshot — тот же PII, что и host
     "serial",
@@ -94,13 +101,23 @@ def _stereo_diagnostics(coord: SboomCoordinator) -> dict[str, Any]:
     def fingerprint(value: str | None) -> str | None:
         return hashlib.sha256(value.encode()).hexdigest()[:24] if value else None
 
+    now = monotonic()
+
+    def age(updated: float | None) -> int | None:
+        return max(0, int(now - updated)) if updated is not None else None
+
     channel = str(info.channel or "").lower()
     mode = device.multiroom_mode if device else None
     attrs = stereo_attributes(coord)
+    playing = getattr(coord.track, "playing", None)
+    buffering = getattr(coord.track, "buffering", None)
+    attempt = getattr(coord, "last_stereo_attempt", None)
     return {
         "status": info.status,
         "device_hash": fingerprint(info.device_id),
-        "partner_hash": fingerprint(info.partner_device_id),
+        "partner_hash": fingerprint(info.partner_device_id) if info.pair_key else None,
+        "peer_format": info.peer_format,
+        "match_count": info.match_count,
         "channel": channel if channel in {"left", "right"} else None,
         "mode": mode
         if isinstance(mode, str) and mode in {"NONE", "STEREO_PAIR", "MASTER", "SLAVE", "MULTIROOM"}
@@ -108,7 +125,16 @@ def _stereo_diagnostics(coord: SboomCoordinator) -> dict[str, Any]:
         "active": attrs["stereo_pair_active"],
         "connected": coord.connected,
         "partner_connected": info.partner.connected if info.partner else None,
+        "track_present": coord.track is not None,
+        "playing": playing if isinstance(playing, bool) else None,
+        "buffering": buffering if isinstance(buffering, bool) else None,
+        "stereo_age_sec": age(getattr(coord, "stereo_updated_at", None)),
+        "playback_age_sec": age(getattr(coord, "playback_updated_at", None)),
         "playback_blocked": attrs["stereo_playback_blocked"],
+        "block_code": attrs["stereo_playback_block_code"],
+        "last_attempt": attempt
+        if attempt in ("guarded", "accepted", "rejected", "timeout")
+        else None,
     }
 
 
@@ -116,13 +142,16 @@ def _build_diagnostics(hass: HomeAssistant, entry: ConfigEntry) -> dict[str, Any
     coord: SboomCoordinator | None = getattr(entry, "runtime_data", None)
 
     payload: dict[str, Any] = {
-        "entry": {
-            "version": entry.version,
-            "minor_version": getattr(entry, "minor_version", None),
-            "data": async_redact_data(dict(entry.data), TO_REDACT),
-            "options": async_redact_data(dict(entry.options), TO_REDACT),
-            "title": entry.title,
-        },
+        "entry": async_redact_data(
+            {
+                "version": entry.version,
+                "minor_version": getattr(entry, "minor_version", None),
+                "data": dict(entry.data),
+                "options": dict(entry.options),
+                "title": entry.title,
+            },
+            TO_REDACT,
+        ),
         "coordinator": (
             async_redact_data(_coordinator_snapshot(coord), TO_REDACT) if coord else None
         ),

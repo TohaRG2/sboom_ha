@@ -63,7 +63,7 @@ from .lyrics_client import Lyrics
 from .lyrics_manager import LyricsManager
 from .play_history import async_get_play_history, listening_item
 from .raw_channel import RawChannel
-from .stereo import async_stereo_playback
+from .stereo import StereoPlaybackError, async_stereo_playback
 
 # Event types для HA event bus.
 EVENT_TRACK_CHANGED = "sboom_track_changed"
@@ -185,6 +185,7 @@ class SboomCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self.state: SpeakerState | None = None
         self.stereo_updated_at: float | None = None
         self.playback_updated_at: float | None = None
+        self.last_stereo_attempt: str | None = None
         self.track: TrackInfo | None = None
         self.paired_bt: list[BluetoothDevice] = []  # спаренные BT-устройства (op=19)
         self.scanned_bt: list[BluetoothDevice] = []
@@ -542,7 +543,27 @@ class SboomCoordinator(DataUpdateCoordinator[dict[str, Any]]):
 
     # ─────────────────────── единый командный слой ───────────────────────
 
-    async def async_execute(self, action: str, value: Any = None) -> None:
+    @asynccontextmanager
+    async def _playback_attempt(self, pair_id: str | None) -> AsyncIterator[None]:
+        """Record only a bounded outcome, never the requested content."""
+        try:
+            async with async_stereo_playback(self, pair_id=pair_id):
+                yield
+        except StereoPlaybackError:
+            self.last_stereo_attempt = "guarded"
+            raise
+        except PlaybackRejectedError:
+            self.last_stereo_attempt = "rejected"
+            raise
+        except TimeoutError:
+            self.last_stereo_attempt = "timeout"
+            raise
+        else:
+            self.last_stereo_attempt = "accepted"
+
+    async def async_execute(
+        self, action: str, value: Any = None, *, pair_id: str | None = None
+    ) -> None:
         """Выполнить команду через общий транспорт и защиту запуска стереопары."""
         spec = COMMAND_SPECS.get(action)
         if spec is None:
@@ -556,7 +577,7 @@ class SboomCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             raise RuntimeError("speaker unavailable")
         method = getattr(self.client, method_name)
         if action == "play":
-            async with async_stereo_playback(self):
+            async with self._playback_attempt(pair_id):
                 await method()
                 self._apply_optimistic_for(action, value)
         else:
@@ -569,11 +590,11 @@ class SboomCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             await self.async_request_refresh()
 
 
-    async def async_play_deeplink(self, deeplink: str) -> bool:
+    async def async_play_deeplink(self, deeplink: str, *, pair_id: str | None = None) -> bool:
         """Запустить новый контент, не разделяя уже играющую стереопару."""
         if self._transport_paused:
             raise RuntimeError("speaker unavailable")
-        async with async_stereo_playback(self):
+        async with self._playback_attempt(pair_id):
             accepted = await send_play_deeplink(self.client, deeplink)
             if not accepted:
                 raise PlaybackRejectedError("Колонка отклонила запуск воспроизведения")
