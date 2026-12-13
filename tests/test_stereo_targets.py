@@ -150,6 +150,50 @@ async def test_group_commands_and_queue(live):
     assert client.send_result.call_args.args[0] == 3
 
 
+@pytest.mark.parametrize("action,method,value", [
+    ("shuffle", "media_shuffle", True), ("repeat", "media_repeat", "one"),
+    ("repeat", "media_repeat", "all"), ("repeat", "media_repeat", "none"),
+    ("like", "media_like", None), ("remove_like", "media_remove_like", None),
+    ("dislike", "media_dislike", None), ("seek", "seek_to", 72),
+    ("playback_speed", "set_playback_speed", 1.25), ("find_remote", "find_remote", None),
+    ("mute", "media_mute", None), ("unmute", "media_unmute", None),
+])
+async def test_pair_controls_send_once_and_reject_a_stale_song(live, action, method, value):
+    hass, left, right, _ = live
+    for member in (left, right):
+        member.track = make_track(playing=True, track_id="123")
+        setattr(member.client, method, AsyncMock())
+    client = connection()
+    ws.ws_state(hass, client, {"id": 1, "pair_id": PAIR_ID})
+    payload = client.send_result.call_args.args[1]
+    assert payload["stereo"]["control_track_id"] == "123"
+    assert payload["state"]["muted"] == right.state.muted
+    msg = {"id": 2, "action": action, "pair_id": PAIR_ID}
+    if action not in ("find_remote", "mute", "unmute"):
+        msg["track_id"] = "123"
+    if value is not None:
+        msg["value"] = value
+    await ws.ws_command(hass, client, msg)
+    client.send_error.assert_not_called()
+    getattr(right.client, method).assert_awaited_once_with(*(() if value is None else (value,)))
+    if "track_id" in msg:
+        for member in (left, right):
+            member.track = make_track(playing=True, track_id="456")
+        await ws.ws_command(hass, client, msg)
+        assert client.send_error.call_args.args[1] == "stereo_track_changed"
+        assert getattr(right.client, method).await_count == 1
+    getattr(left.client, method).assert_not_awaited()
+
+
+async def test_pair_rating_with_equivalent_roles_uses_only_one_member(live):
+    hass, left, right, _ = live
+    for member in (left, right):
+        member.device_state.multiroom_mode = "NONE"
+        member.client.media_like = AsyncMock()
+    await ws.ws_command(hass, connection(), {"id": 1, "action": "like", "pair_id": PAIR_ID, "track_id": "1001"})
+    assert left.client.media_like.await_count + right.client.media_like.await_count == 1
+
+
 async def test_service_deduplicates_before_order_dependent_routing(live, monkeypatch):
     hass, left, right, _ = live
     registry = dr.async_get(hass)
@@ -377,19 +421,48 @@ async def test_replacement_does_not_queue_another_start_after_rejection(live, mo
     native.assert_awaited_once()
 
 
-async def test_track_changes_at_socket_lock_cancel_replacement(live):
+@pytest.mark.parametrize("command", ["replace", "like", "seek", "repeat", "shuffle"])
+async def test_track_changes_at_socket_lock_cancel_commands(live, command):
     _, left, right, _ = live
     for member in (left, right):
         member.track = make_track(playing=True, track_id="123")
     right.client._ws = SimpleNamespace(send=AsyncMock())
     right.client.pin_access_token = "test"
     async with right.client._lock:
-        task = asyncio.create_task(right.async_play_deeplink(URL, pair_id=PAIR_ID, replace_track_id="123"))
+        if command == "replace":
+            action = right.async_play_deeplink(URL, pair_id=PAIR_ID, replace_track_id="123")
+        else:
+            value = {"seek": 10, "repeat": "all", "shuffle": True}.get(command)
+            action = right.async_execute(command, value, pair_id=PAIR_ID)
+        task = asyncio.create_task(action)
         await asyncio.sleep(0)
         left.track.track_id = right.track.track_id = "456"
     with pytest.raises(HomeAssistantError):
         await asyncio.wait_for(task, 0.4)
     right.client._ws.send.assert_not_awaited()
+
+
+async def test_ha_pair_controls_use_the_current_role_and_optimistic_values(live):
+    _, left, right, entities = live
+    player = entities[-1]
+    for member in (left, right):
+        for method in ("media_shuffle", "media_repeat", "media_mute", "set_volume", "seek_to"):
+            setattr(member.client, method, AsyncMock())
+    right.state.volume_percent = 50
+    await player.async_set_shuffle(True)
+    await player.async_set_repeat("one")
+    await player.async_mute_volume(True)
+    await player.async_media_seek(12)
+    await player.async_volume_down()
+    await player.async_volume_up()
+    right.client.media_shuffle.assert_awaited_once_with(True)
+    right.client.media_repeat.assert_awaited_once_with("one")
+    right.client.seek_to.assert_awaited_once_with(12)
+    right.client.media_mute.assert_awaited_once_with()
+    assert player.is_volume_muted
+    assert [c.args for c in right.client.set_volume.await_args_list] == [(45,), (50,)]
+    for method in ("media_shuffle", "media_repeat", "media_mute", "set_volume", "seek_to"):
+        getattr(left.client, method).assert_not_awaited()
 
 
 async def test_history_selects_fresh_source_and_never_implicitly_clears(live, monkeypatch):

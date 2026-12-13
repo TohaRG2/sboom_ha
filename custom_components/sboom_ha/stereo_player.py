@@ -23,6 +23,7 @@ from .media_player import SboomMediaPlayer
 from .stereo import (
     StereoPlaybackError,
     _playback_stale,
+    control_track_id,
     pair_digest,
     pair_route_error,
     pair_start_error,
@@ -133,6 +134,7 @@ class StereoTarget:
     def control_state(self) -> dict[str, Any]:
         return {
             "replace_track_id": replaceable_track_id(self.route, self.pair_id),
+            "control_track_id": control_track_id(self.route, self.pair_id),
             "shared_volume": True,
         }
 
@@ -176,6 +178,9 @@ class SboomStereoPlayer(SboomMediaPlayer):
         MediaPlayerEntityFeature.PLAY | MediaPlayerEntityFeature.PAUSE
         | MediaPlayerEntityFeature.VOLUME_SET | MediaPlayerEntityFeature.NEXT_TRACK
         | MediaPlayerEntityFeature.PREVIOUS_TRACK
+        | MediaPlayerEntityFeature.SEEK | MediaPlayerEntityFeature.VOLUME_MUTE
+        | MediaPlayerEntityFeature.SHUFFLE_SET | MediaPlayerEntityFeature.REPEAT_SET
+        | MediaPlayerEntityFeature.VOLUME_STEP
     )
 
     def __init__(self, registry: StereoPlayerRegistry, key: tuple[str, str], owner: str) -> None:
@@ -207,8 +212,8 @@ class SboomStereoPlayer(SboomMediaPlayer):
         return level / 100 if level is not None else None
 
     @property
-    def is_volume_muted(self) -> None:
-        return None
+    def is_volume_muted(self) -> bool | None:
+        return getattr(target.route.state, "muted", None) if (target := self._target) else None
 
     @property
     def extra_state_attributes(self) -> dict[str, Any]:
@@ -237,7 +242,7 @@ class SboomStereoPlayer(SboomMediaPlayer):
             coro.close()
         raise HomeAssistantError("Выберите отдельную колонку для этой команды.")
 
-    async def _pair_command(self, action: str, *args: int) -> None:
+    async def _pair_command(self, action: str, *args: int | str) -> None:
         if not (target := self._target):
             raise HomeAssistantError("Стереопара недоступна. Проверьте состав пары.")
         route = target.command_route()
@@ -245,6 +250,29 @@ class SboomStereoPlayer(SboomMediaPlayer):
 
     async def async_set_volume_level(self, volume: float) -> None:
         await self._pair_command("volume", max(0, min(100, round(volume * 100))))
+
+    async def _step_volume(self, delta: float) -> None:
+        if (level := self.volume_level) is None:
+            raise HomeAssistantError("Дождитесь обновления громкости стереопары.")
+        await self.async_set_volume_level(level + delta)
+
+    async def async_volume_up(self) -> None:
+        await self._step_volume(0.05)
+
+    async def async_volume_down(self) -> None:
+        await self._step_volume(-0.05)
+
+    async def async_mute_volume(self, mute: bool) -> None:
+        await self._pair_command("mute" if mute else "unmute")
+
+    async def async_media_seek(self, position: float) -> None:
+        await self._pair_command("seek", max(0, int(position)))
+
+    async def async_set_shuffle(self, shuffle: bool) -> None:
+        await self._pair_command("shuffle", shuffle)
+
+    async def async_set_repeat(self, repeat: str) -> None:
+        await self._pair_command("repeat", repeat)
 
     async def async_media_next_track(self) -> None:
         await self._pair_command("next")

@@ -36,7 +36,7 @@ from .const import DOMAIN
 from .coordinator import COMMAND_SPECS, PlaybackRejectedError, SboomCoordinator
 from .helpers import cover_url, sber_device_id
 from .play_history import async_get_play_history, async_record_play
-from .stereo import StereoPlaybackError, stereo_attributes
+from .stereo import TRACK_COMMANDS, StereoPlaybackError, control_track_id, stereo_attributes
 from .stereo_player import StereoTarget, stereo_registry
 from .zvuk_client import ZvukClient
 
@@ -175,7 +175,7 @@ def _state_payload(
             "pair_id": coordinator.pair_id,
             "connected": all(c.connected for c in coordinator.members),
             "version": hass.data.get(f"{DOMAIN}_version"),
-            "state": {"volume_percent": coordinator.volume_percent},
+            "state": _serialize_state(coordinator.route.state) if coordinator.route.connected else None,
             "track": _serialize_track(source.track, source.current_cover()) if source else None,
             "stereo": {
                 **coordinator.attributes(),
@@ -596,6 +596,7 @@ async def ws_track_meta(
     {
         vol.Required("type"): "sboom/command",
         vol.Optional("channel"): vol.In(("left", "right")),
+        vol.Optional("track_id"): str,
         vol.Required("action"): vol.In(sorted(COMMAND_SPECS)),
         vol.Optional("value"): vol.Any(int, float, bool, str),
         vol.Optional("pair_id"): str,
@@ -624,13 +625,26 @@ async def ws_command(
                 raise ValueError("Канал используется только для громкости стереопары.")
             await target.set_channel_volume(msg["channel"], msg.get("value"))
         elif isinstance(target, StereoTarget):
-            if msg["action"] not in ("play", "pause", "volume", "next", "prev", "previous"):
+            action, value = msg["action"], msg.get("value")
+            route = target.command_route()
+            if action in TRACK_COMMANDS:
+                if "track_id" in msg and msg["track_id"] != control_track_id(route, target.pair_id):
+                    raise StereoPlaybackError("stereo_track_changed", "Текущий трек изменился.", {})
+                if action == "shuffle" and type(value) is not bool:
+                    raise ValueError("Укажите режим перемешивания.")
+                if action == "repeat" and value not in ("none", "off", "all", "one"):
+                    raise ValueError("Неизвестный режим повтора.")
+                if action == "playback_speed" and (type(value) not in (int, float) or not 0.5 <= value <= 2):
+                    raise ValueError("Неизвестная скорость воспроизведения.")
+                if action == "seek":
+                    duration = getattr(route.track, "duration_sec", None)
+                    if not duration or type(value) is not int or not 0 <= value <= duration:
+                        raise ValueError("Позиция вне трека.")
+            elif action not in ("play", "pause", "volume", "next", "prev", "previous", "mute", "unmute", "find_remote"):
                 raise ValueError("Для этой команды выберите отдельную колонку.")
-            if msg["action"] == "volume" and (
-                type(msg.get("value")) is not int or not 0 <= msg["value"] <= 100
-            ):
+            if action == "volume" and (type(value) is not int or not 0 <= value <= 100):
                 raise ValueError("Укажите громкость от 0 до 100.")
-            await target.command_route().async_execute(msg["action"], msg.get("value"), pair_id=target.pair_id)
+            await route.async_execute(action, value, pair_id=target.pair_id)
         else:
             await target.async_execute(msg["action"], msg.get("value"))
     except TimeoutError:

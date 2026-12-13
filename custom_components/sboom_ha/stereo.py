@@ -25,6 +25,9 @@ if TYPE_CHECKING:
 _PLAYBACK_DATA = f"{DOMAIN}_stereo_playback"
 _OBSERVED_PEERS = f"{DOMAIN}_stereo_observed_peers"
 _RESERVATION_SECONDS = 15.0
+TRACK_COMMANDS = frozenset({
+    "like", "remove_like", "dislike", "remove_dislike", "shuffle", "repeat", "playback_speed", "seek",
+})
 _INVALID_STEREO_FIELDS = frozenset(
     {
         "invalid_stereo_pair_device",
@@ -500,12 +503,29 @@ def verify_selection(coord: SboomCoordinator, expected: StereoPairInfo) -> Stere
     return current
 
 
+def control_track_id(coord: SboomCoordinator, pair_id: str) -> str | None:
+    """Track controls also work on pause and with equivalent NONE/NONE roles."""
+    info = resolve_stereo(coord)
+    if (info.status != "confirmed" or not info.pair_key or pair_digest(info.pair_key) != pair_id
+            or not info.partner or pair_route_error(coord, info.partner)):
+        return None
+    now = monotonic()
+    for member in (coord, info.partner):
+        if (not member.connected or _stale(member, now) or _playback_stale(member, now)
+                or not member.track or not member.track.playing_known or member.track.buffering):
+            return None
+    track_id = _text(coord.track.track_id)
+    return track_id if track_id and track_id == info.partner.track.track_id else None
+
+
 @contextmanager
 def stereo_command(coord: SboomCoordinator, pair_id: str, action: str) -> Iterator[None]:
-    """Volume and pause stay available during playback. Skip requires the active route."""
+    """Validate the route and pin track-dependent commands until the socket write."""
     expected = resolve_stereo(coord)
     skip = action in {"next", "previous", "prev"}
-    track_id = replaceable_track_id(coord, pair_id) if skip else None
+    needs_track = skip or action in TRACK_COMMANDS
+    identify = replaceable_track_id if skip else control_track_id
+    track_id = identify(coord, pair_id) if needs_track else None
 
     def check() -> None:
         current = verify_selection(coord, expected)
@@ -516,7 +536,7 @@ def stereo_command(coord: SboomCoordinator, pair_id: str, action: str) -> Iterat
         if error := pair_route_error(coord, current.partner):
             raise error
 
-        if skip and (not track_id or replaceable_track_id(coord, pair_id) != track_id):
+        if needs_track and (not track_id or identify(coord, pair_id) != track_id):
             raise StereoPlaybackError("stereo_track_changed", "Дождитесь общего трека на обеих колонках.", {})
 
     check()

@@ -240,6 +240,43 @@ test("Automatic selection is deterministic for extra speakers with duplicate nam
   panel.disconnectedCallback();
 });
 
+test("Panel ignores placeholder version and auto-hides pair controls", async () => {
+  const api = load();
+  const panel = api.view("panel");
+  panel.panel = { config: { version: "0" } };
+  assert.equal(panel._version, "");
+  await panel._ensureFeed();
+  api.subscriptions[0].cb({ ...state, version: "0.42.0-beta.9" });
+  panel._idle = true;
+  assert.equal(panel._version, "0.42.0-beta.9");
+  assert.match(flatten(panel.render()), /player idle/);
+  panel._wake();
+  assert.doesNotMatch(flatten(panel.render()), /player idle/);
+  panel.disconnectedCallback();
+});
+
+test("Pair uses current song for feedback and cycles all repeat modes", async () => {
+  const api = load();
+  const controls = Object.assign(api.view("controls"), { pairId: id, state: {
+    track: { track_id: "77" }, state: { volume_percent: 28 },
+    stereo: { ...stereo, shared_volume: true, control_track_id: "77" },
+  } });
+  for (const repeat of ["off", "playlist", "track"]) {
+    controls.state.track.repeat = repeat;
+    controls._cycleRepeat();
+  }
+  assert.deepEqual(api.calls.map(m => m.value), ["all", "one", "none"]);
+  controls._toggleShuffle();
+  controls._toggleLike();
+  controls.state.track.liked = true;
+  controls._toggleLike();
+  assert.deepEqual(api.calls.slice(-3).map(m => m.action), ["shuffle", "like", "remove_like"]);
+  assert.ok(api.calls.every(m => m.pair_id === id && !m.entry_id && m.track_id === "77"));
+  controls.state.track.track_id = "88";
+  await controls._dislike();
+  assert.equal(api.calls.length, 6);
+});
+
 test("A detached catalogue cannot issue a delayed command through its old target", async () => {
   const api = load();
   const browse = Object.assign(api.view("browse"), { pairId: id, stereo, isConnected: false });

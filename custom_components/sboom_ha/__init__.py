@@ -1,6 +1,7 @@
 """SBoom (LAN) — Home Assistant custom integration for SberBoom-class speakers."""
 from __future__ import annotations
 
+import asyncio
 import logging
 import pathlib
 from typing import Any
@@ -107,19 +108,18 @@ async def _async_register_panel(
     отключённой боковой панели. Опцией `panel_enabled` (Settings →
     Integrations → SBoom → Configure) управляется только пункт в боковом меню.
     """
-    # 1. Статика www/ — один раз на HA, вне зависимости от panel_enabled.
-    # Маркер ставится ДО await'ов: при параллельном setup двух entries иначе
-    # статика регистрировалась бы дважды (TOCTOU — аудит #14).
+    # Обе колонки могут загружаться одновременно. Не публикуем URL панели
+    # до регистрации статики и получения версии из manifest.
     static_marker = f"{DOMAIN}_static_registered"
-    if not hass.data.get(static_marker):
-        hass.data[static_marker] = True
-        panel_dir = str(pathlib.Path(__file__).parent / "www")
-        await hass.http.async_register_static_paths(
-            [StaticPathConfig(PANEL_STATIC_PATH, panel_dir, cache_headers=False)]
-        )
-        # Версия из manifest → cache-buster JS меняется вместе с версией.
-        integration = await async_get_integration(hass, DOMAIN)
-        hass.data[f"{DOMAIN}_version"] = integration.version or "0"
+    async with hass.data.setdefault(f"{DOMAIN}_panel_lock", asyncio.Lock()):
+        if not hass.data.get(static_marker):
+            integration = await async_get_integration(hass, DOMAIN)
+            panel_dir = str(pathlib.Path(__file__).parent / "www")
+            await hass.http.async_register_static_paths(
+                [StaticPathConfig(PANEL_STATIC_PATH, panel_dir, cache_headers=False)]
+            )
+            hass.data[f"{DOMAIN}_version"] = integration.version or ""
+            hass.data[static_marker] = True
 
     # 2. Боковая панель — refcount-семантика (см. _sync_panel).
     _sync_panel(hass, assume_loaded=entry)
@@ -152,7 +152,7 @@ def _sync_panel(
     )
     registered = bool(hass.data.get(marker))
     if wanted and not registered:
-        version = hass.data.get(f"{DOMAIN}_version", "0")
+        version = hass.data.get(f"{DOMAIN}_version", "")
         async_register_built_in_panel(
             hass,
             component_name="custom",

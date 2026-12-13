@@ -292,11 +292,14 @@ export class SboomFeedBase extends LitElement {
 
   async _onSeek(e) {
     const target = this.targetFields();
-    if (!this.hass || !target?.entry_id || this.isConnected === false) return;
+    if (!this.hass || !target || this.isConnected === false) return;
+    const trackId = this._state?.stereo?.control_track_id;
+    if (target.pair_id && (!trackId || trackId !== String(this._state?.track?.track_id))) return;
     try {
       await this.hass.callWS({
         type: "sboom/command",
         action: "seek",
+        ...(target.pair_id ? { track_id: trackId } : {}),
         value: Math.round(e.detail.value),
         ...target,
       });

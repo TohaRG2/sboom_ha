@@ -75,7 +75,8 @@ class SboomPanel extends SboomFeedBase {
   }
 
   get _version() {
-    return this.panel?.config?.version || this._state?.version || "";
+    return [this._state?.version, this.panel?.config?.version]
+      .find(v => v && String(v) !== "0") || "";
   }
 
   // при переключении колонки закрываем дропдаун; сброс glow — в хуке базы
@@ -179,11 +180,6 @@ class SboomPanel extends SboomFeedBase {
             0 12px 30px -18px rgba(0, 0, 0, 0.48),
             inset 0 0 0 1px rgba(255, 255, 255, 0.06);
         }
-        .player.pair { min-height: 340px; }
-        .player.pair .glass {
-          background: linear-gradient(to top, rgba(8,8,12,.8), rgba(8,8,12,.55));
-        }
-        .player.pair sboom-controls { max-height: none; overflow: visible; }
         .art {
           position: absolute;
           inset: 0;
@@ -361,7 +357,7 @@ class SboomPanel extends SboomFeedBase {
         /* простой: «схлопываем» — прячем контролы+громкость, оставляем
            метаданные и прогресс; высота падает до минимума + лёгкая (не
            сильная) прозрачность */
-        .player.idle:not(:focus-within) .glass {
+        .player.idle:not(:has(:focus-visible)) .glass {
           padding-bottom: 14px;
           opacity: 0.82;
         }
@@ -386,7 +382,7 @@ class SboomPanel extends SboomFeedBase {
             margin-top 0.45s ease;
         }
         /* idle: контролы+громкость схлопываются в ноль */
-        .player.idle:not(:focus-within) sboom-controls {
+        .player.idle:not(:has(:focus-visible)) sboom-controls {
           max-height: 0;
           opacity: 0;
           margin-top: 0;
@@ -418,7 +414,7 @@ class SboomPanel extends SboomFeedBase {
             position: static;
           }
           .player {
-            min-height: 370px;
+            min-height: 392px;
           }
           .glass {
             padding: 24px 18px 18px;
@@ -445,8 +441,9 @@ class SboomPanel extends SboomFeedBase {
           ${this._error ? html`<div class="error">${this._error}</div>` : ""}
 
           <div
-            class="player ${this._pairId ? "pair" : this._idle ? "idle" : ""}"
-            @pointermove=${this._wake}
+            class="player ${this._idle ? "idle" : ""}"
+            @keydown=${this._wake}
+          @pointermove=${this._wake}
             @pointerdown=${this._wake}
             @touchstart=${this._wake}
           >
@@ -504,6 +501,7 @@ class SboomPanel extends SboomFeedBase {
           </div>
 
           <sboom-stereo
+            .connected=${!!connected}
             .hass=${this.hass}
             .stereo=${this._state?.stereo}
             .devices=${this._devices}

@@ -66,7 +66,8 @@ class SboomControls extends LitElement {
   get _repeat() {
     const r = this._track?.repeat;
     if (r === "one" || r === "all" || r === "none") return r;
-    if (r === "context") return "all";
+    if (r === "context" || r === "playlist") return "all";
+    if (r === "track") return "one";
     return "none";
   }
   get _muted() {
@@ -77,20 +78,34 @@ class SboomControls extends LitElement {
     return typeof v === "number" ? v : 0;
   }
 
+  get _fullControls() {
+    return !this.pairId || this.state?.stereo?.control_track_id !== undefined;
+  }
+  get _controlTrack() {
+    const id = this.state?.stereo?.control_track_id;
+    return id && id === String(this._track?.track_id) ? id : null;
+  }
+
   async _command(action, value) {
     const target = targetFields(this.entryId, this.pairId);
     if (!this.hass || this.isConnected === false || !target) return;
+    const msg = { type: "sboom/command", action, ...target };
     if (target.pair_id && !["play", "pause"].includes(action)) {
       if (!this.state?.stereo?.shared_volume) return;
       if (action === "volume") {
         if (!Number.isInteger(value) || value < 0 || value > 100) return;
-      } else if (!["prev", "next"].includes(action) || !this.state.stereo.replace_track_id) return;
+      } else if (["prev", "next"].includes(action)) {
+        if (!this.state.stereo.replace_track_id) return;
+      } else if (!this._fullControls) return;
+      else if (!["mute", "unmute", "find_remote"].includes(action)) {
+        if (!this._controlTrack) return;
+        msg.track_id = this._controlTrack;
+      }
     }
     if (action === "play" && this._startBlocked) {
       this._toast(this._startBlockReason, "info");
       return;
     }
-    const msg = { type: "sboom/command", action, ...target };
     if (value !== undefined) msg.value = value;
     try {
       const response = await this.hass.callWS(msg);
@@ -98,6 +113,7 @@ class SboomControls extends LitElement {
       this.dispatchEvent(
         new CustomEvent("command-done", { bubbles: true, composed: true })
       );
+      return true;
     } catch (err) {
       this._toast(`Ошибка: ${err.message || err}`, "error");
     }
@@ -119,11 +135,8 @@ class SboomControls extends LitElement {
     // лайк ↔ снять лайк (дизлайк — отдельная кнопка)
     this._command(this._liked ? "remove_like" : "like");
   }
-  _dislike() {
-    // дизлайк текущего трека (тюнинг персональной волны). Состояние
-    // «disliked» колонка не отдаёт — действие одноразовое.
-    this._command("dislike");
-    this._toast("Дизлайк", "info");
+  async _dislike() {
+    if (await this._command("dislike")) this._toast("Дизлайк", "info");
   }
   _toggleShuffle() {
     this._command("shuffle", !this._shuffle);
@@ -142,9 +155,8 @@ class SboomControls extends LitElement {
     const next = steps[(idx + 1) % steps.length];
     this._command("playback_speed", next);
   }
-  _findRemote() {
-    this._command("find_remote");
-    this._toast("Ищу пульт…", "info");
+  async _findRemote() {
+    if (await this._command("find_remote")) this._toast("Ищу пульт…", "info");
   }
   _onVolume(e) {
     this._command("volume", Number(e.target.value));
@@ -306,7 +318,7 @@ class SboomControls extends LitElement {
         padding: 4px;
       }
       .volume .speaker { display: flex; padding: 4px; color: rgba(255,255,255,.82); }
-      .ic:disabled { opacity: .42; cursor: default; }
+      .ic:disabled, .speed:disabled { opacity: .42; cursor: default; }
       input[type="range"] {
         flex: 1;
         min-width: 0;
@@ -387,12 +399,14 @@ class SboomControls extends LitElement {
           : "Повтор выключен";
 
     const pairControls = this.state?.stereo?.shared_volume;
+    const waiting = !!this.pairId && !this._controlTrack;
     const canSkip = !this.pairId || !!this.state?.stereo?.replace_track_id;
     const showVolume = !this.pairId || (pairControls && Number.isFinite(this.state?.state?.volume_percent));
     return html`
       <div class="row">
-        ${this.pairId ? nothing : html`<button
+        ${!this._fullControls ? nothing : html`<button
           class="ic sm ${this._shuffle ? "on" : ""}"
+          ?disabled=${waiting}
           aria-label="Перемешать"
           aria-pressed=${this._shuffle ? "true" : "false"}
           @click=${this._toggleShuffle}
@@ -424,8 +438,9 @@ class SboomControls extends LitElement {
         >
           ${this._ico(I.next, 26)}
         </button>` : nothing}
-        ${this.pairId ? nothing : html`<button
+        ${!this._fullControls ? nothing : html`<button
           class="ic sm rep ${repeat !== "none" ? "on" : ""}"
+          ?disabled=${waiting}
           aria-label=${repeatLabel}
           @click=${this._cycleRepeat}
         >
@@ -436,20 +451,22 @@ class SboomControls extends LitElement {
         </button>`}
       </div>
 
-      ${this.pairId ? nothing : html`<div class="actions">
+      ${!this._fullControls ? nothing : html`<div class="actions">
         <button
           class="ic ${this._liked ? "liked" : ""}"
+          ?disabled=${waiting}
           aria-label=${this._liked ? "Убрать лайк" : "Лайк"}
           aria-pressed=${this._liked ? "true" : "false"}
           @click=${this._toggleLike}
         >
           ${this._ico(this._liked ? I.heartOn : I.heartOff, 22)}
         </button>
-        <button class="ic" aria-label="Дизлайк" @click=${this._dislike}>
+        <button class="ic" ?disabled=${waiting} aria-label="Дизлайк" @click=${this._dislike}>
           ${this._ico(I.dislike, 21)}
         </button>
         <button
           class="speed ${this._speed !== 1 ? "on" : ""}"
+          ?disabled=${waiting}
           aria-label="Скорость воспроизведения ${this._fmtSpeed(this._speed)}"
           @click=${this._cycleSpeed}
         >
@@ -461,7 +478,7 @@ class SboomControls extends LitElement {
       </div>`}
 
       ${!showVolume ? nothing : html`<div class="volume">
-        ${this.pairId ? html`<span class="speaker" aria-hidden="true">${this._ico(I.vol, 20)}</span>` : html`<button
+        ${!this._fullControls ? html`<span class="speaker" aria-hidden="true">${this._ico(I.vol, 20)}</span>` : html`<button
           class="ic"
           aria-label=${this._muted ? "Включить звук" : "Выключить звук"}
           @click=${this._toggleMute}

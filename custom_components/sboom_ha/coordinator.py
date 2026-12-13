@@ -9,7 +9,7 @@ import re
 import time
 from collections import deque
 from collections.abc import AsyncIterator, Callable
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, nullcontext
 from dataclasses import replace
 from datetime import timedelta
 from typing import Any
@@ -582,18 +582,12 @@ class SboomCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             async with self._playback_attempt(pair_id):
                 await method()
                 self._apply_optimistic_for(action, value)
-        elif pair_id is not None and action in {"pause", "volume", "next", "previous", "prev"}:
-            with stereo_command(self, pair_id, action):
+        else:
+            with stereo_command(self, pair_id, action) if pair_id is not None else nullcontext():
                 if value_kind is None:
                     await method()
                 else:
                     await method(value)
-            self._apply_optimistic_for(action, value)
-        else:
-            if value_kind is None:
-                await method()
-            else:
-                await method(value)
             self._apply_optimistic_for(action, value)
         if action in _REFRESH_ACTIONS:
             await self.async_request_refresh()
