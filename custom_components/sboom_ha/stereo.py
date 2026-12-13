@@ -343,7 +343,8 @@ def pair_track_finished(master: SboomCoordinator, slave: SboomCoordinator) -> bo
         and not first.buffering and not second.buffering
         and _text(first.track_id) and first.track_id == second.track_id
         and duration and duration > 0 and duration == second.duration_sec
-        and first.position_sec == duration and second.position_sec == duration
+        and (first.position_sec or 0) >= duration
+        and (second.position_sec or 0) >= duration
     )
 
 

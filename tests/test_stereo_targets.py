@@ -102,11 +102,11 @@ def test_active_metadata_and_disabled_start_on_both_playing(live):
     assert client.send_result.call_args.args[1]["stereo"]["stereo_playback_block_code"] == "stereo_pair_conflict"
 
 
-@pytest.mark.parametrize("ended", [True, False])
-async def test_pair_can_start_after_slave_keeps_playing_flag_at_end(live, monkeypatch, ended):
+@pytest.mark.parametrize(("position", "ended"), [(100, False), (101, True), (102, True)])
+async def test_pair_can_start_after_slave_keeps_playing_flag_at_end(live, monkeypatch, position, ended):
     hass, slave, master, added = live
     master.track = make_track(playing=False, position_sec=101, duration_sec=101)
-    slave.track = make_track(playing=True, position_sec=101 if ended else 100, duration_sec=101)
+    slave.track = make_track(playing=True, position_sec=position, duration_sec=101)
     client = connection()
     ws.ws_state(hass, client, {"id": 3, "pair_id": PAIR_ID})
     payload = client.send_result.call_args.args[1]
