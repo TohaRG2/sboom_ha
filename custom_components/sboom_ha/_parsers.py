@@ -48,7 +48,8 @@ _STEREO_FIELDS = frozenset(
     {"multiroom_mode", "stereo_pair_active", "stereo_pair_channel", "stereo_pair_device"}
 )
 _INVALID_STEREO_FIELDS = frozenset(
-    {"invalid_stereo_pair_active", "invalid_stereo_pair_channel", "invalid_stereo_pair_device"}
+    {"invalid_stereo_pair_active", "invalid_stereo_pair_channel", "invalid_stereo_pair_device",
+     "invalid_multiroom_mode"}
 )
 _STEREO_PARTNER_MAX_LENGTH = 256
 _DEVICE_STATE_KEYS = frozenset(
@@ -100,6 +101,8 @@ def parse_device_state(data: dict[str, Any]) -> DeviceState:
         if "mode" in multiroom and (mode is None or isinstance(mode, str)):
             ds.multiroom_mode = mode
             stereo_present.add("multiroom_mode")
+        elif "mode" in multiroom:
+            stereo_present.add("invalid_multiroom_mode")
         sp = multiroom.get("stereoPair")
         if isinstance(sp, dict):
             active = sp.get("active")

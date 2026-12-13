@@ -16,7 +16,9 @@ from homeassistant.exceptions import InvalidDeviceAutomationConfig
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers.typing import ConfigType
 
+from ._ha_helpers import iter_coordinators
 from .const import DOMAIN
+from .stereo_player import device_entry_ids, pair_identifiers, stereo_registry
 
 if TYPE_CHECKING:
     from .coordinator import SboomCoordinator
@@ -43,25 +45,26 @@ async def async_get_actions(
     hass: HomeAssistant, device_id: str
 ) -> list[dict[str, str]]:
     """Список device-действий для устройства колонки."""
+    device = dr.async_get(hass).async_get(device_id)
+    actions = ("play", "pause") if pair_identifiers(device) else ACTION_TYPES
     return [
         {
             CONF_DOMAIN: DOMAIN,
             CONF_DEVICE_ID: device_id,
             CONF_TYPE: action_type,
         }
-        for action_type in ACTION_TYPES
+        for action_type in actions
     ]
 
 
 def _coordinator(hass: HomeAssistant, ha_device_id: str) -> SboomCoordinator:
     """Координатор колонки по HA registry device_id (через её config entry)."""
     device = dr.async_get(hass).async_get(ha_device_id)
-    if device is not None:
-        for entry_id in device.config_entries:
-            entry = hass.config_entries.async_get_entry(entry_id)
-            coordinator = getattr(entry, "runtime_data", None) if entry else None
-            if coordinator is not None:
-                return coordinator
+    if device is not None and not pair_identifiers(device):
+        ids = device_entry_ids(device)
+        matches = [c for entry, c in iter_coordinators(hass) if entry.entry_id in ids]
+        if len(matches) == 1:
+            return matches[0]
     raise InvalidDeviceAutomationConfig(
         f"SBoom device {ha_device_id} not found or not loaded"
     )
@@ -74,16 +77,27 @@ async def async_call_action_from_config(
     context: Context | None,
 ) -> None:
     """Выполнить device-действие."""
-    coordinator = _coordinator(hass, config[CONF_DEVICE_ID])
-    client = coordinator.client
     action = config[CONF_TYPE]
+    device = dr.async_get(hass).async_get(config[CONF_DEVICE_ID])
+    if ids := pair_identifiers(device):
+        if len(ids) != 1 or action not in ("play", "pause"):
+            raise InvalidDeviceAutomationConfig("Для этой команды выберите отдельную колонку.")
+        target = stereo_registry(hass).resolve_target(ids[0])
+        if not target:
+            raise InvalidDeviceAutomationConfig("Стереопара недоступна.")
+        await target.command_route().async_execute(action, pair_id=target.pair_id)
+        return
+    coordinator = _coordinator(hass, config[CONF_DEVICE_ID])
+    if action == "play":
+        await coordinator.async_execute(action)
+        return
+    client = coordinator.client
 
     if action == "refresh_metadata":
         await coordinator.async_request_refresh()
         return
 
     coro = {
-        "play": client.media_play,
         "pause": client.media_pause,
         "next": client.media_next,
         "previous": client.media_prev,

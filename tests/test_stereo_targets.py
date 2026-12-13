@@ -7,7 +7,7 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import device_registry as dr
-from sboom_ha import coordinator, services, stereo_player
+from sboom_ha import _parsers, coordinator, device_action, device_trigger, services, stereo_player
 from sboom_ha import websocket_api as ws
 from sboom_ha.const import CONF_DEVICE_MODEL
 from sboom_ha.media_player import async_setup_entry
@@ -296,3 +296,57 @@ async def test_selection_pinned_across_async_search(live, change, monkeypatch):
     with pytest.raises(HomeAssistantError):
         await services._handle_play_music(hass, ServiceCall(data={"query": "music"}))
     native.assert_not_awaited()
+
+
+async def test_device_automation_uses_one_guarded_route_and_no_wildcard_trigger(live):
+    from homeassistant.exceptions import InvalidDeviceAutomationConfig
+
+    hass, left, right, _ = live
+    registry = dr.async_get(hass)
+    for uid, ids in (("P", {("sber_stereo_pair", PAIR_ID)}), ("L", set())):
+        registry.register(SimpleNamespace(id=uid, config_entry_id=left.entry.entry_id, identifiers=ids))
+    for c in (left, right):
+        c.client.media_play = AsyncMock()
+        c.client.media_pause = AsyncMock()
+    right.track.playing = True
+    actions = await device_action.async_get_actions(hass, "P")
+    assert {a["type"] for a in actions} == {"play", "pause"}
+    assert await device_trigger.async_get_triggers(hass, "P") == []
+    with pytest.raises(InvalidDeviceAutomationConfig):
+        await device_trigger.async_attach_trigger(
+            hass, {"device_id": "P", "type": "track_changed"}, AsyncMock(), {},
+        )
+    for uid in ("P", "L"):
+        with pytest.raises(HomeAssistantError):
+            await device_action.async_call_action_from_config(
+                hass, {"device_id": uid, "type": "play"}, {}, None,
+            )
+    with pytest.raises(InvalidDeviceAutomationConfig):
+        await device_action.async_call_action_from_config(
+            hass, {"device_id": "P", "type": "next"}, {}, None,
+        )
+    left.client.media_play.assert_not_awaited()
+    right.client.media_play.assert_not_awaited()
+    await device_action.async_call_action_from_config(
+        hass, {"device_id": "P", "type": "pause"}, {}, None,
+    )
+    right.client.media_pause.assert_awaited_once()
+    left.client.media_pause.assert_not_awaited()
+
+
+async def test_invalid_mode_blocks_cached_master_until_valid_update(live, monkeypatch):
+    hass, _, right, _ = live
+    native = AsyncMock(return_value=True)
+    monkeypatch.setattr(coordinator, "send_play_deeplink", native)
+    client = connection()
+    for raw in ({"mode": 42, "stereoPair": {"active": True}}, {"stereoPair": {"active": True}}):
+        new = _parsers.parse_device_state({"multiroom": raw})
+        right.state.device = _parsers.merge_stereo_device_state(right.device_state, new)
+        assert right.device_state.multiroom_mode == "MASTER"
+        await ws.ws_play(hass, client, {"id": 8, "pair_id": PAIR_ID, "deeplink": URL})
+        native.assert_not_awaited()
+        assert client.send_error.call_args.args[1] == "stereo_route_unknown"
+    new = _parsers.parse_device_state({"multiroom": {"mode": "MASTER"}})
+    right.state.device = _parsers.merge_stereo_device_state(right.device_state, new)
+    await ws.ws_play(hass, client, {"id": 9, "pair_id": PAIR_ID, "deeplink": URL})
+    native.assert_awaited_once()

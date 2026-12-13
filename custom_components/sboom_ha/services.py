@@ -27,7 +27,7 @@ from .const import BT_CMD_CONNECT, BT_CMD_DISCONNECT, BT_CMD_REMOVE, DOMAIN, OPT
 from .coordinator import SboomCoordinator
 from .play_history import async_record_play
 from .stereo import resolve_stereo, verify_selection
-from .stereo_player import PAIR_DOMAIN, StereoTarget, stereo_registry
+from .stereo_player import StereoTarget, device_entry_ids, pair_identifiers, stereo_registry
 from .zvuk_client import ZvukClient
 
 _LOGGER = logging.getLogger(__name__)
@@ -116,7 +116,7 @@ def _coords_from_call(
             device = device_reg.async_get(did)
             if not device:
                 raise ServiceValidationError(translation_domain=DOMAIN, translation_key=no_match_key)
-            pair_ids = [uid for domain, uid in getattr(device, "identifiers", ()) if domain == PAIR_DOMAIN]
+            pair_ids = pair_identifiers(device)
             if pair_ids:
                 if not allow_pairs or len(pair_ids) != 1:
                     raise ServiceValidationError("Для этой команды выберите физическую колонку.")
@@ -125,9 +125,10 @@ def _coords_from_call(
                     raise ServiceValidationError("Состав стереопары не подтверждён.")
                 selected.extend(target.members)
                 continue
-            if not any(eid in all_coords for eid in device.config_entries):
+            entry_ids = device_entry_ids(device)
+            if not entry_ids.intersection(all_coords):
                 raise ServiceValidationError(translation_domain=DOMAIN, translation_key=no_match_key)
-            for entry_id in device.config_entries:
+            for entry_id in entry_ids:
                 if entry_id in all_coords:
                     selected.append(all_coords[entry_id])
 

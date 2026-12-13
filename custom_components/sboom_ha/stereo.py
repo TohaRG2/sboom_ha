@@ -313,6 +313,8 @@ def pair_route_error(
         or getattr(other, "stereo_pair_active", None) is not True
         or own_mode not in {"MASTER", "NONE"}
         or other_mode not in {"SLAVE", "NONE"}
+        or any("invalid_multiroom_mode" in (getattr(state, "stereo_fields_present", None) or ())
+               for state in (own, other))
     ):
         return StereoPlaybackError(
             "stereo_route_unknown",

@@ -33,6 +33,18 @@ _DATA_KEY = "sboom_ha_stereo_players"
 PAIR_DOMAIN = "sber_stereo_pair"
 
 
+def pair_identifiers(device: Any) -> list[str]:
+    """Only these identifiers allow a device to act as a logical pair."""
+    return [uid for domain, uid in getattr(device, "identifiers", ()) if domain == PAIR_DOMAIN]
+
+
+def device_entry_ids(device: Any) -> set[str]:
+    """Prefer the per-entry registry API while supporting older merged devices."""
+    if entry_id := getattr(device, "config_entry_id", None):
+        return {entry_id}
+    return set(getattr(device, "config_entries", ()))
+
+
 def _role(coord: SboomCoordinator) -> str:
     return str(getattr(coord.device_state, "multiroom_mode", "")).upper()
 
@@ -123,7 +135,7 @@ def stereo_registry(hass: HomeAssistant) -> StereoPlayerRegistry:
 class SboomStereoPlayer(SboomMediaPlayer):
     """Optional controller for a confirmed pair using its existing connections."""
 
-    _attr_name = "Стереопара (beta)"
+    _attr_name = None
     _attr_entity_registry_enabled_default = False
     _attr_icon = "mdi:speaker-multiple"
     _attr_supported_features = MediaPlayerEntityFeature.PLAY | MediaPlayerEntityFeature.PAUSE
@@ -139,7 +151,7 @@ class SboomStereoPlayer(SboomMediaPlayer):
         self._attr_unique_id = f"sboom_ha_stereo_{self._pair_id}"
         self._attr_device_info = DeviceInfo(
             identifiers={(PAIR_DOMAIN, self._pair_id)},
-            name="Стереопара", manufacturer="SberDevices", model="SberBoom",
+            name="Стереопара SberBoom", manufacturer="SberDevices", model="SberBoom",
         )
 
     @property
