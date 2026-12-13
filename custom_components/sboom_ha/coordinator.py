@@ -63,7 +63,7 @@ from .lyrics_client import Lyrics
 from .lyrics_manager import LyricsManager
 from .play_history import async_get_play_history, listening_item
 from .raw_channel import RawChannel
-from .stereo import StereoPlaybackError, async_stereo_playback
+from .stereo import StereoPlaybackError, async_stereo_playback, stereo_pause
 
 # Event types для HA event bus.
 EVENT_TRACK_CHANGED = "sboom_track_changed"
@@ -580,6 +580,10 @@ class SboomCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             async with self._playback_attempt(pair_id):
                 await method()
                 self._apply_optimistic_for(action, value)
+        elif action == "pause" and pair_id is not None:
+            with stereo_pause(self, pair_id):
+                await method()
+            self._apply_optimistic_for(action, value)
         else:
             if value_kind is None:
                 await method()

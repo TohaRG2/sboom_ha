@@ -23,7 +23,7 @@ export const tokens = css`
     --sb-line: var(--divider-color, rgba(127, 127, 127, 0.2));
     --sb-ink: var(--primary-text-color, #e8eaed);
     --sb-ink-dim: var(--secondary-text-color, rgba(232, 234, 237, 0.65));
-    --sb-ink-faint: var(--disabled-text-color, rgba(232, 234, 237, 0.42));
+    --sb-ink-faint: var(--disabled-text-color, var(--secondary-text-color, rgba(232, 234, 237, 0.42)));
     --sb-accent: var(--primary-color, #03a9f4);
     --sb-glow: var(--primary-color, #03a9f4);
     --sb-glow-soft: color-mix(in srgb, var(--sb-glow) 20%, transparent);

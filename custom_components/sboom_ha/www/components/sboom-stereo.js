@@ -1,5 +1,6 @@
 /** Read-only native stereo topology; playback safety stays on the server. */
 import { LitElement, css, html, nothing } from "../lit-base.js";
+import { channelLabel } from "./sboom-target.js";
 
 const STATUS = {
   confirmed: "Стереопара",
@@ -35,10 +36,15 @@ class SboomStereo extends LitElement {
   render() {
     const stereo = this.stereo;
     if (!stereo || !STATUS[stereo.stereo_pair_status]) return nothing;
-    const channel = { left: "Левый канал", right: "Правый канал" }[String(stereo.stereo_pair_channel || "").toLowerCase()];
+    const channel = stereo.stereo_pair_channel && channelLabel(stereo.stereo_pair_channel);
     return html`<div class="pair">
       <strong>${STATUS[stereo.stereo_pair_status]}</strong>
-      <div class="details">${channel ? html`${channel} · ` : nothing}${this._partnerName}</div>
+      ${stereo.members?.length ? html`
+        ${stereo.members.map(({ entry_id, channel }) => html`<div class="details">
+          ${channelLabel(channel)} · ${this.devices.find(d => d.entry_id === entry_id)?.name || "не подключён"}
+        </div>`)}
+        <div class="details">Для настройки громкости выберите отдельную колонку.</div>
+      ` : html`<div class="details">${channel ? html`${channel} · ` : nothing}${this._partnerName}</div>`}
       ${stereo.stereo_playback_blocked ? html`<div class="blocked" role="status">${stereo.stereo_playback_block_reason || "Запуск временно недоступен. Проверьте партнёра стереопары."}</div>` : nothing}
     </div>`;
   }

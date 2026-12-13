@@ -45,6 +45,7 @@ class SboomPanel extends SboomFeedBase {
 
   constructor() {
     super();
+    this._supportsPairs = true;
     this._glow = DEFAULT_GLOW;
     this._picker = false; // открыт ли дропдаун выбора колонки
     this._lastCover = null;
@@ -90,9 +91,9 @@ class SboomPanel extends SboomFeedBase {
   }
 
   // при переключении колонки закрываем дропдаун; сброс glow — в хуке базы
-  _selectDevice(entryId) {
+  _selectDevice(entryId, pairId) {
     this._picker = false;
-    super._selectDevice(entryId);
+    super._selectDevice(entryId, pairId);
   }
 
   _onDeviceSelected(_entryId) {
@@ -101,8 +102,7 @@ class SboomPanel extends SboomFeedBase {
   }
 
   get _deviceName() {
-    const d = this._devices.find((x) => x.entry_id === this._entryId);
-    return d?.name || "SberBoom";
+    return this._selectedTarget?.name || (this._pairId ? "Стереопара" : "SberBoom");
   }
 
   // serial активной колонки — мост к сущностям эквалайзера sberhome
@@ -235,7 +235,7 @@ class SboomPanel extends SboomFeedBase {
           display: inline-flex;
           align-items: center;
           gap: 9px;
-          max-width: 60vw;
+          max-width: 100%;
           border: none;
           background: rgba(0, 0, 0, 0.3);
           backdrop-filter: blur(8px);
@@ -282,7 +282,10 @@ class SboomPanel extends SboomFeedBase {
           position: absolute;
           top: calc(100% + 6px);
           left: 0;
-          min-width: 210px;
+          width: min(260px, 82vw);
+          max-height: 220px;
+          overflow-y: auto;
+          overflow-wrap: anywhere;
           padding: 6px;
           background: rgba(20, 20, 26, 0.94);
           backdrop-filter: blur(22px);
@@ -298,7 +301,7 @@ class SboomPanel extends SboomFeedBase {
           width: 100%;
           border: none;
           background: none;
-          color: var(--sb-ink);
+          color: #f0f1f5;
           font: inherit;
           font-size: 13px;
           text-align: left;
@@ -307,10 +310,11 @@ class SboomPanel extends SboomFeedBase {
           cursor: pointer;
         }
         .menu button:hover {
-          background: var(--sb-elev-2);
+          background: rgba(255,255,255,.1);
         }
         .menu button[aria-current="true"] {
-          color: var(--sb-glow);
+          background: rgba(255,255,255,.15);
+          font-weight: 600;
         }
         .version {
           font-family: var(--sb-mono);
@@ -410,7 +414,9 @@ class SboomPanel extends SboomFeedBase {
   render() {
     const connected = this._state?.connected;
     const cover = this._state?.track?.cover_url || "";
-    const multi = this._devices.length > 1;
+    const targets = this._targets;
+    const multi = targets.length > 1 || (targets.length && !this._selectedTarget);
+    const ready = this.targetFields() && this._state;
     return html`
       <div
         class="wrap"
@@ -446,15 +452,15 @@ class SboomPanel extends SboomFeedBase {
                 </button>
                 ${this._picker && multi
                   ? html`<div class="menu" role="menu">
-                      ${this._devices.map(
+                      ${targets.map(
                         (d) => html`<button
                           role="menuitemradio"
-                          aria-current=${d.entry_id === this._entryId
+                          aria-current=${(d.pair_id ? d.pair_id === this._pairId : d.entry_id === this._entryId)
                             ? "true"
                             : "false"}
-                          @click=${() => this._selectDevice(d.entry_id)}
+                          @click=${() => this._selectDevice(d.entry_id, d.pair_id)}
                         >
-                          <span class="dot"></span>${d.name}
+                          <span class="dot"></span>${d.label}
                         </button>`
                       )}
                     </div>`
@@ -470,11 +476,12 @@ class SboomPanel extends SboomFeedBase {
                 .state=${this._state}
                 @seek=${this._onSeek}
               ></sboom-nowplaying>
-              <sboom-controls
+              ${ready ? html`<sboom-controls
                 .hass=${this.hass}
                 .state=${this._state}
                 .entryId=${this._entryId}
-              ></sboom-controls>
+                .pairId=${this._pairId}
+              ></sboom-controls>` : nothing}
             </div>
           </div>
 
@@ -485,7 +492,7 @@ class SboomPanel extends SboomFeedBase {
           ></sboom-stereo>
 
           <!-- параметры звука — прямо под карточкой с обложкой -->
-          <sboom-equalizer
+          ${ready && this._entryId ? html`<sboom-equalizer
             .hass=${this.hass}
             .serial=${this._serial}
           ></sboom-equalizer>
@@ -493,11 +500,13 @@ class SboomPanel extends SboomFeedBase {
             .hass=${this.hass}
             .entryId=${this._entryId}
             .connected=${!!connected}
-          ></sboom-bluetooth>
+          ></sboom-bluetooth>` : nothing}
         </section>
 
         <section class="right">
-          <sboom-browse
+          ${ready ? html`<sboom-browse
+            .pairId=${this._pairId}
+            .stereo=${this._state?.stereo}
             .hass=${this.hass}
             .entryId=${this._entryId}
             .currentTrackId=${this._state?.track?.track_id}
@@ -505,7 +514,7 @@ class SboomPanel extends SboomFeedBase {
               this._state.track.track_id, this._state.track.media_source,
               this._state.track.title, this._state.track.artists, this._state.track.playing,
             ]) : ""}
-          ></sboom-browse>
+          ></sboom-browse>` : nothing}
         </section>
       </div>
 

@@ -160,7 +160,7 @@ class SboomNowPlaying extends LitElement {
   }
 
   _onPointerDown(e) {
-    if (!this._duration) return;
+    if (!this._duration || this.state?.pair_id) return;
     e.preventDefault();
     const el = e.currentTarget;
     this._dragging = true;
@@ -182,13 +182,14 @@ class SboomNowPlaying extends LitElement {
 
   // Оптимистичный якорь после перемотки: база = значение, часы — сейчас.
   _seekTo(value) {
+    if (this.state?.pair_id) return;
     this._basePos = value;
     this._baseWall = Date.now();
     this._emitSeek(value);
   }
 
   _onKeyScrub(e) {
-    if (!this._duration) return;
+    if (!this._duration || this.state?.pair_id) return;
     const step = e.shiftKey ? 30 : 5;
     let value = null;
     if (e.key === "ArrowRight")
@@ -385,13 +386,13 @@ class SboomNowPlaying extends LitElement {
           <div
             class="track ${this._dragging ? "dragging" : ""}"
             role="slider"
-            tabindex=${dur ? "0" : "-1"}
+            tabindex=${dur && !this.state?.pair_id ? "0" : "-1"}
             aria-label="Позиция воспроизведения"
             aria-valuemin="0"
             aria-valuemax=${dur}
             aria-valuenow=${Math.round(pos)}
             aria-valuetext=${`${this._fmt(pos)} из ${this._fmt(dur)}`}
-            aria-disabled=${dur ? "false" : "true"}
+            aria-disabled=${dur && !this.state?.pair_id ? "false" : "true"}
             @pointerdown=${this._onPointerDown}
             @pointermove=${this._onPointerMove}
             @pointerup=${this._onPointerUp}

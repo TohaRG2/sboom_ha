@@ -31,7 +31,7 @@ def pair(*, configured=True):
             stereo_pair_active=configured,
             stereo_pair_device=peer if configured else "",
             stereo_pair_channel=channel if configured else "",
-            multiroom_mode="STEREO_PAIR" if configured else "NONE",
+            multiroom_mode="NONE",
         )
         # Real HA APIs absent in the deliberately small project stubs.
         coord.listeners = []

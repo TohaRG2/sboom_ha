@@ -11,7 +11,9 @@ import inspect
 import logging
 import ssl
 import uuid
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
 from typing import Any
 
 import websockets
@@ -94,6 +96,25 @@ _LOGGER = logging.getLogger(__name__)
 # ─────────────────────────────────────────────────────────────────────
 # Pair-handshake и команды
 # ─────────────────────────────────────────────────────────────────────
+
+_PRE_SEND: ContextVar[Callable[[], None] | None] = ContextVar("sboom_pre_send", default=None)
+
+
+@contextmanager
+def validate_before_send(check: Callable[[], None]) -> Iterator[None]:
+    """Revalidate a native command after the socket queue, only in its own task."""
+    task = asyncio.current_task()
+
+    def validate() -> None:
+        if asyncio.current_task() is task:
+            check()
+
+    token = _PRE_SEND.set(validate)
+    try:
+        yield
+    finally:
+        _PRE_SEND.reset(token)
+
 
 class PairTimeout(Exception):
     """Колонка не подтвердила pair (нет нажатия '+' за timeout)."""
@@ -433,6 +454,8 @@ class SberSpeakerClient:
         if not ws:
             raise RuntimeError("not connected")
         async with self._lock:
+            if check := _PRE_SEND.get():
+                check()
             await ws.send(self._envelope(str(uuid.uuid4()), request_data))
 
     async def _request_response(self, request_data: bytes, timeout: float = 5.0) -> bytes:
@@ -459,6 +482,8 @@ class SberSpeakerClient:
         try:
             async with asyncio.timeout(timeout):
                 async with self._lock:
+                    if check := _PRE_SEND.get():
+                        check()
                     if msg_id in self._pending:
                         raise ValueError("duplicate message id")
                     self._pending[msg_id] = fut

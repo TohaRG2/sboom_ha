@@ -12,7 +12,8 @@
  * реагируют мгновенно. Ошибка → `@toast`.
  */
 
-import { LitElement, css, html, svg } from "../lit-base.js";
+import { LitElement, css, html, svg, nothing } from "../lit-base.js";
+import { targetFields } from "./sboom-target.js";
 
 const REPEAT_CYCLE = { none: "all", all: "one", one: "none", context: "one" };
 
@@ -38,6 +39,7 @@ class SboomControls extends LitElement {
       hass: { type: Object },
       state: { type: Object },
       entryId: { type: String },
+      pairId: { type: String },
     };
   }
 
@@ -46,6 +48,7 @@ class SboomControls extends LitElement {
     this.hass = null;
     this.state = null;
     this.entryId = null;
+    this.pairId = null;
   }
 
   get _track() {
@@ -75,12 +78,17 @@ class SboomControls extends LitElement {
   }
 
   async _command(action, value) {
-    if (!this.hass) return;
-    const msg = { type: "sboom/command", action };
+    const target = targetFields(this.entryId, this.pairId);
+    if (!this.hass || this.isConnected === false || !target || (target.pair_id && !["play", "pause"].includes(action))) return;
+    if (action === "play" && this._startBlocked) {
+      this._toast(this._startBlockReason, "info");
+      return;
+    }
+    const msg = { type: "sboom/command", action, ...target };
     if (value !== undefined) msg.value = value;
-    if (this.entryId) msg.entry_id = this.entryId;
     try {
-      await this.hass.callWS(msg);
+      const response = await this.hass.callWS(msg);
+      if (response?.success === false) throw new Error(response.message || "Колонка отклонила команду");
       this.dispatchEvent(
         new CustomEvent("command-done", { bubbles: true, composed: true })
       );
@@ -96,10 +104,6 @@ class SboomControls extends LitElement {
     return this.state?.stereo?.stereo_playback_block_reason || "Проверьте партнёра стереопары.";
   }
   _togglePlay() {
-    if (!this._playing && this._startBlocked) {
-      this._toast(this._startBlockReason, "info");
-      return;
-    }
     return this._command(this._playing ? "pause" : "play");
   }
   _toggleMute() {
@@ -373,7 +377,7 @@ class SboomControls extends LitElement {
 
     return html`
       <div class="row">
-        <button
+        ${this.pairId ? nothing : html`<button
           class="ic sm ${this._shuffle ? "on" : ""}"
           aria-label="Перемешать"
           aria-pressed=${this._shuffle ? "true" : "false"}
@@ -387,7 +391,7 @@ class SboomControls extends LitElement {
           @click=${() => this._command("prev")}
         >
           ${this._ico(I.prev, 26)}
-        </button>
+        </button>`}
         <button
           class="play"
           aria-label=${playing ? "Пауза" : "Воспроизвести"}
@@ -397,7 +401,7 @@ class SboomControls extends LitElement {
         >
           ${this._ico(playing ? I.pause : I.play, 25)}
         </button>
-        <button
+        ${this.pairId ? nothing : html`<button
           class="ic"
           aria-label="Следующий трек"
           @click=${() => this._command("next")}
@@ -413,10 +417,10 @@ class SboomControls extends LitElement {
           ${repeat === "one"
             ? html`<span class="badge" aria-hidden="true">1</span>`
             : ""}
-        </button>
+        </button>`}
       </div>
 
-      <div class="actions">
+      ${this.pairId ? nothing : html`<div class="actions">
         <button
           class="ic ${this._liked ? "liked" : ""}"
           aria-label=${this._liked ? "Убрать лайк" : "Лайк"}
@@ -459,7 +463,7 @@ class SboomControls extends LitElement {
           @change=${this._onVolume}
         />
         <span class="val">${this._volume}%</span>
-      </div>
+      </div>`}
     `;
   }
 }

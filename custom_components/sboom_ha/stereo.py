@@ -5,8 +5,8 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
-from collections.abc import AsyncIterator
-from contextlib import asynccontextmanager
+from collections.abc import AsyncIterator, Iterator
+from contextlib import asynccontextmanager, contextmanager
 from dataclasses import dataclass, field
 from ipaddress import ip_address
 from time import monotonic
@@ -15,6 +15,7 @@ from typing import TYPE_CHECKING, Any
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import entity_registry as er
 
+from .api import validate_before_send
 from .const import CONF_DEVICE_ID, CONF_DEVICE_MODEL, CONF_HOST, DOMAIN
 from .helpers import sber_device_id
 
@@ -62,6 +63,7 @@ class StereoPlaybackError(HomeAssistantError):
 class _PairPlayback:
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     owner: str | None = None
+    pair_target: bool = False
     reserved_until: float = 0.0
 
 
@@ -307,10 +309,10 @@ def pair_route_error(
             details,
         )
     if (
-        getattr(own, "stereo_pair_active", None) is False
-        or getattr(other, "stereo_pair_active", None) is False
-        or own_mode == "SLAVE"
-        or other_mode == "MASTER"
+        getattr(own, "stereo_pair_active", None) is not True
+        or getattr(other, "stereo_pair_active", None) is not True
+        or own_mode not in {"MASTER", "NONE"}
+        or other_mode not in {"SLAVE", "NONE"}
     ):
         return StereoPlaybackError(
             "stereo_route_unknown",
@@ -415,7 +417,7 @@ def _playback_error(
     playback = coord.hass.data.get(_PLAYBACK_DATA, {}).get(info.pair_key)
     if (
         playback
-        and (pair_target or playback.owner != coord.entry.entry_id)
+        and (pair_target or playback.pair_target or playback.owner != coord.entry.entry_id)
         and playback.reserved_until > now
     ):
         return StereoPlaybackError(
@@ -460,18 +462,62 @@ def stereo_attributes(coord: SboomCoordinator) -> dict[str, Any]:
     }
 
 
+def verify_selection(coord: SboomCoordinator, expected: StereoPairInfo) -> StereoPairInfo:
+    """Reject changed entries, even if a reload reused both serial numbers."""
+    current = resolve_stereo(coord)
+    if (
+        getattr(coord.entry, "runtime_data", None) is not coord
+        or current.status != expected.status
+        or current.pair_key != expected.pair_key
+        or current.partner is not expected.partner
+    ):
+        raise StereoPlaybackError(
+            "stereo_pair_conflict",
+            "Состав стереопары изменился. Обновите список устройств.",
+            {"status": current.status},
+        )
+    return current
+
+
+@contextmanager
+def stereo_pause(coord: SboomCoordinator, pair_id: str) -> Iterator[None]:
+    """A pair pause validates the route but must remain possible while busy."""
+    expected = resolve_stereo(coord)
+
+    def check() -> None:
+        current = verify_selection(coord, expected)
+        if (current.status != "confirmed" or not current.pair_key
+                or pair_digest(current.pair_key) != pair_id or not current.partner
+                or not coord.connected or not current.partner.connected):
+            raise StereoPlaybackError("stereo_pair_unavailable", "Стереопара недоступна.", {})
+        if error := pair_route_error(coord, current.partner):
+            raise error
+
+    check()
+    with validate_before_send(check):
+        yield
+
+
 @asynccontextmanager
 async def async_stereo_playback(
     coord: SboomCoordinator, *, pair_id: str | None = None
 ) -> AsyncIterator[None]:
     """Serialize paired native commands and reserve successful starts until metadata arrives."""
     info = resolve_stereo(coord)
+
+    def check() -> None:
+        current = verify_selection(coord, info)
+        error = _playback_error(coord, current, pair_target=pair_id is not None, pair_id=pair_id)
+        if error:
+            raise error
+
     if pair_id is not None:
         error = _playback_error(coord, info, pair_target=True, pair_id=pair_id)
         if error:
             raise error
     if info.status == "unpaired":
-        yield
+        with validate_before_send(check):
+            yield
         return
     if info.pair_key is None:
         error = _playback_error(coord, info)
@@ -482,18 +528,10 @@ async def async_stereo_playback(
         info.pair_key, _PairPlayback()
     )
     async with playback.lock:
-        # The peer may have changed state while this request waited for a native command.
-        current = resolve_stereo(coord)
-        error = _playback_error(coord, current, pair_target=pair_id is not None, pair_id=pair_id)
-        if error:
-            raise error
-        if current.pair_key != info.pair_key or current.partner is not info.partner:
-            raise StereoPlaybackError(
-                "stereo_pair_conflict",
-                "Состав стереопары изменился во время запуска. Повторите команду после обновления состояния.",
-                {"status": current.status, "partner_device_id": current.partner_device_id},
-            )
+        check()
         # A failed/cancelled call creates no reservation and cannot undo an earlier ACK.
-        yield
+        with validate_before_send(check):
+            yield
         playback.owner = coord.entry.entry_id
+        playback.pair_target = pair_id is not None
         playback.reserved_until = monotonic() + _RESERVATION_SECONDS

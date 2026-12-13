@@ -8,7 +8,8 @@ function component(file, tag) {
   class Element extends EventTarget { requestUpdate() {} }
   const code = readFileSync(new URL(`../../custom_components/sboom_ha/www/components/${file}`, import.meta.url), "utf8").replace(/^import .*;\s*$/gm, "");
   const template = (strings, ...values) => ({ strings, values });
-  vm.runInNewContext(code, { LitElement: Element, html: template, svg: template, css: template, nothing: null, CustomEvent, customElements: { define: (name, klass) => registry.set(name, klass), get: (name) => registry.get(name) } });
+  const targets = readFileSync(new URL("../../custom_components/sboom_ha/www/components/sboom-target.js", import.meta.url), "utf8").replace(/^export /gm, "");
+  vm.runInNewContext(targets + "\n" + code, { LitElement: Element, html: template, svg: template, css: template, nothing: null, CustomEvent, customElements: { define: (name, klass) => registry.set(name, klass), get: (name) => registry.get(name) } });
   return new (registry.get(tag))();
 }
 function flatten(value) {

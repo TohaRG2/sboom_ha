@@ -233,6 +233,8 @@ def active_pair(pair):
         ("NONE", "MASTER", "stereo_route_unknown"),
         ("MASTER", "MASTER", "stereo_pair_conflict"),
         ("SLAVE", "SLAVE", "stereo_pair_conflict"),
+        ("MULTIROOM", "MULTIROOM", "stereo_route_unknown"),
+        (None, None, "stereo_route_unknown"),
     ],
 )
 async def test_logical_target_checks_the_selected_route(
@@ -384,9 +386,12 @@ async def test_pair_waiter_does_not_use_reloaded_runtime_with_same_serial(active
 async def test_two_independent_pairs_have_separate_reservations():
     hass = HomeAssistant()
     left = native_speaker(hass, "A", "1L", "sberboom-r2_B")
-    native_speaker(hass, "B", "1R", "sberboom-r2_A")
-    native_speaker(hass, "C", "2L", "sberboom-r2_D")
+    one_right = native_speaker(hass, "B", "1R", "sberboom-r2_A")
+    two_left = native_speaker(hass, "C", "2L", "sberboom-r2_D")
     right = native_speaker(hass, "D", "2R", "C")
+    for member in (left, one_right, two_left, right):
+        member.device_state.stereo_pair_active = True
+        member.device_state.multiroom_mode = "NONE"
     async with stereo.async_stereo_playback(left, pair_id=stereo.pair_digest(("A", "B"))):
         pass
     assert stereo.pair_start_error(right) is None

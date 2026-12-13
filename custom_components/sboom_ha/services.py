@@ -26,7 +26,7 @@ from ._ha_helpers import get_zvuk_client, iter_coordinators
 from .const import BT_CMD_CONNECT, BT_CMD_DISCONNECT, BT_CMD_REMOVE, DOMAIN, OPT_ENABLE_TV_CONTROLS
 from .coordinator import SboomCoordinator
 from .play_history import async_record_play
-from .stereo import resolve_stereo
+from .stereo import resolve_stereo, verify_selection
 from .stereo_player import PAIR_DOMAIN, StereoTarget, stereo_registry
 from .zvuk_client import ZvukClient
 
@@ -215,14 +215,18 @@ def _play_targets(coords: list[SboomCoordinator]) -> list[SboomCoordinator | Ste
 
 
 async def _handle_play_music(hass: HomeAssistant, call: ServiceCall) -> None:
-    targets = _play_targets(_coords_from_call(hass, call, allow_pairs=True))
+    selected = _coords_from_call(hass, call, allow_pairs=True)
+    snapshots = {c.entry.entry_id: resolve_stereo(c) for c in selected}
+    targets = _play_targets(selected)
     deeplink = await _resolve_deeplink(hass, call.data)
+    for member in selected:
+        verify_selection(member, snapshots[member.entry.entry_id])
     recorded = False
     for target in targets:
         group = isinstance(target, StereoTarget)
         coord = target.command_route() if group else target
-        if group and any(_loaded_coordinators(hass).get(c.entry.entry_id) is not c for c in target.members):
-            raise ServiceValidationError("Состав стереопары изменился. Обновите список устройств.")
+        for member in target.members if group else [coord]:
+            verify_selection(member, snapshots[member.entry.entry_id])
         try:
             if group:
                 accepted = await coord.async_play_deeplink(deeplink, pair_id=target.pair_id)

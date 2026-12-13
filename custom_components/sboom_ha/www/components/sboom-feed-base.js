@@ -4,7 +4,7 @@
  * Наследуется И полностраничной панелью (`sboom-panel`), И Lovelace-карточкой
  * (`sboom-card`). Владеет источником состояния: push-подпиской `sboom/subscribe`
  * на координатор с деградацией до 5-сек поллинга, списком колонок
- * (`sboom/devices`) и адресацией по `entry_id` (мультирум), а также релеем
+ * (`sboom/devices`) и адресацией по `entry_id` или `pair_id`, а также релеем
  * @seek/@toast от дочерних компонентов.
  *
  * Presentation-слой (раскладка, glow, idle, версия) остаётся в подклассе.
@@ -13,6 +13,7 @@
  *   _onDeviceSelected(id)   — после переключения колонки (панель: сброс glow).
  */
 import { LitElement } from "../lit-base.js";
+import { targetFields, channelLabel } from "./sboom-target.js";
 
 export class SboomFeedBase extends LitElement {
   static get properties() {
@@ -22,6 +23,9 @@ export class SboomFeedBase extends LitElement {
       _error: { type: String },
       _devices: { type: Array },
       _entryId: { type: String },
+      _pairs: { type: Array },
+      _pairId: { type: String },
+      _targetReady: { type: Boolean },
     };
   }
 
@@ -31,10 +35,16 @@ export class SboomFeedBase extends LitElement {
     this._error = "";
     this._devices = [];
     this._entryId = null;
-    this._devicesLoaded = false;
+    this._pairs = [];
+    this._pairId = null;
+    // Старые карточки знают только entry_id и не должны выбрать пару автоматически.
+    this._supportsPairs = false;
+    this._targetReady = false;
+    this._generation = 0;
+    this._stateRequest = 0;
     this._unsub = null; // отписка от push-подписки
     this._subscribing = false;
-    this._autoRefresh = null; // fallback-поллинг, если подписка недоступна
+    this._retryTimer = null;
   }
 
   connectedCallback() {
@@ -51,90 +61,172 @@ export class SboomFeedBase extends LitElement {
     if (changed.has("hass") && this.hass) this._ensureFeed();
   }
 
-  // ── источник состояния: push-подписка (мгновенно) с fallback-поллингом ──
-  async _ensureFeed() {
-    if (!this.hass || this._unsub || this._autoRefresh || this._subscribing) {
-      return;
+  static targetOptions(devices = [], pairs = []) {
+    const channels = new Map();
+    const options = [];
+    for (const pair of pairs) {
+      if (!targetFields(null, pair.pair_id) || options.some(d => d.pair_id === pair.pair_id)) continue;
+      const labels = (pair.members || []).map(({ entry_id, channel }) => {
+        channels.set(entry_id, channelLabel(channel));
+        const device = devices.find(d => d.entry_id === entry_id);
+        return `${channelLabel(channel)} · ${device?.name || "не подключён"}`;
+      });
+      const name = pair.name || "Стереопара";
+      const title = /стереопара/i.test(name) ? name : `Стереопара · ${name}`;
+      options.push({ ...pair, name: title, label: [title, ...labels].join(" · ") });
     }
+    for (const device of devices) {
+      const suffix = channels.get(device.entry_id) ||
+        (devices.some(other => other !== device && other.name === device.name) ? device.entry_id.slice(-6) : "");
+      const label = [device.name, suffix].filter(Boolean).join(" · ");
+      options.push({ ...device, name: label, label });
+    }
+    return options;
+  }
+
+  static defaultTarget(devices = [], pairs = []) {
+    const ids = new Set(pairs[0]?.members?.map(m => m.entry_id));
+    if (pairs.length === 1 && devices.length === 2 && ids.size === 2 &&
+        devices.every(d => ids.has(d.entry_id)) && targetFields(null, pairs[0].pair_id)) {
+      return { pair_id: pairs[0].pair_id };
+    }
+    return targetFields(devices[0]?.entry_id);
+  }
+
+  get _targets() {
+    return SboomFeedBase.targetOptions(this._devices, this._pairs);
+  }
+
+  get _selectedTarget() {
+    return this._targets.find(d => this._pairId ? d.pair_id === this._pairId : d.entry_id === this._entryId);
+  }
+
+  targetFields() {
+    return this._targetReady ? targetFields(this._entryId, this._pairId) : null;
+  }
+
+  async _ensureFeed() {
+    if (!this.hass || this.isConnected === false || this._unsub || this._retryTimer || this._subscribing) return;
+    const generation = this._generation;
+    let subscribing = false;
     this._subscribing = true;
     try {
-      await this._loadDevicesOnce();
-      this._unsub = await this.hass.connection.subscribeMessage(
-        (msg) => this._applyState(msg),
-        { type: "sboom/subscribe", entry_id: this._entryId }
+      const result = await this.hass.callWS({ type: "sboom/devices" });
+      if (generation !== this._generation) return;
+      this._devices = result?.devices || [];
+      this._pairs = this._supportsPairs ? result?.pairs || [] : [];
+      if (!this._entryId && !this._pairId) {
+        const target = SboomFeedBase.defaultTarget(this._devices, this._pairs);
+        this._entryId = target?.entry_id || null;
+        this._pairId = target?.pair_id || null;
+      }
+      if (this._pairId && !Array.isArray(result?.pairs)) {
+        throw new Error("Стереопара недоступна. Обновите SBoom и перезагрузите страницу.");
+      }
+      if (!this._selectedTarget || !targetFields(this._entryId, this._pairId)) {
+        throw new Error(this._pairId ? "Стереопара недоступна" : "Колонка недоступна");
+      }
+      if (this._pairId && !["controls", "browse", "history"].every(
+        name => customElements.get("sboom-" + name)?.properties?.pairId
+      )) throw new Error("Стереопара недоступна. Обновите страницу для загрузки компонентов SBoom.");
+      subscribing = true;
+      this._targetReady = true;
+      const unsubscribe = await this.hass.connection.subscribeMessage(
+        msg => {
+          if (generation === this._generation) this._applyState(msg);
+        },
+        { type: "sboom/subscribe", ...this.targetFields() }
       );
-    } catch {
-      // подписка недоступна — деградируем до поллинга
-      this._autoRefresh = setInterval(() => this._fetchState(), 5000);
-      this._fetchState();
+      if (generation === this._generation) this._unsub = unsubscribe;
+      else unsubscribe();
+    } catch (error) {
+      if (generation !== this._generation) return;
+      // При недоступной подписке перечитываем и состояние, и состав каждые 5 с.
+      if (subscribing) await this._fetchState();
+      else {
+        this._targetReady = false;
+        this._state = null;
+        this._error = error.message || String(error);
+      }
+      if (generation === this._generation) this._retryFeed(5000);
     } finally {
-      this._subscribing = false;
+      if (generation === this._generation) this._subscribing = false;
     }
   }
 
-  async _loadDevicesOnce() {
-    if (this._devicesLoaded) return;
-    this._devicesLoaded = true;
-    try {
-      const res = await this.hass.callWS({ type: "sboom/devices" });
-      this._devices = res?.devices || [];
-    } catch {
-      this._devices = [];
-    }
-    if (
-      !this._entryId ||
-      !this._devices.some((d) => d.entry_id === this._entryId)
-    ) {
-      this._entryId = this._devices[0]?.entry_id || null;
-    }
+  _retryFeed(delay) {
+    this._retryTimer = setTimeout(() => {
+      this._retryTimer = null;
+      this._ensureFeed();
+    }, delay);
   }
 
   _teardownFeed() {
-    if (this._unsub) {
-      this._unsub();
-      this._unsub = null;
-    }
-    if (this._autoRefresh) {
-      clearInterval(this._autoRefresh);
-      this._autoRefresh = null;
-    }
+    this._generation++;
+    this._stateRequest++;
+    this._subscribing = false;
+    this._targetReady = false;
+    this._state = null;
+    this._error = "";
+    this._unsub?.();
+    this._unsub = null;
+    clearTimeout(this._retryTimer);
+    this._retryTimer = null;
   }
 
   _applyState(state) {
-    if (state?.terminated) {
-      // Координатор остановлен (reload entry в HA) — переподписываемся на
-      // новый инстанс с небольшой паузой на завершение reload.
+    if (state?.terminated || state?.topology_changed) {
       this._teardownFeed();
-      setTimeout(() => this._ensureFeed(), 2000);
+      this._onDeviceSelected();
+      if (state.terminated) this._retryFeed(2000);
+      else this._ensureFeed();
       return;
     }
-    this._state = state;
+    if (!state || (state.pair_id || null) !== this._pairId) return;
+    this._stateRequest++;
+    if (this._pairId) {
+      const pair = this._selectedTarget;
+      const stereo = state.stereo || {};
+      const blocked = stereo.stereo_playback_blocked ?? !pair.can_start;
+      // Снимок подписки свежее списка устройств. До его получения старт закрыт.
+      this._state = { ...state, stereo: {
+        ...stereo,
+        members: stereo.members || pair.members,
+        stereo_playback_blocked: blocked,
+        stereo_playback_block_reason: blocked ? stereo.stereo_playback_block_reason || pair.block_reason : null,
+      } };
+    } else {
+      this._state = state;
+    }
     this._error = "";
-    this._onStateApplied(state);
+    this._onStateApplied(this._state);
   }
 
   // хук presentation-слоя (панель: ambient glow из обложки)
   _onStateApplied(_state) {}
 
   async _fetchState() {
-    if (!this.hass) return;
+    const target = this.targetFields();
+    if (!this.hass || !target) return;
+    const request = ++this._stateRequest;
     try {
-      this._applyState(
-        await this.hass.callWS({ type: "sboom/state", entry_id: this._entryId })
-      );
-    } catch (e) {
-      this._error = e.message || String(e);
+      const state = await this.hass.callWS({ type: "sboom/state", ...target });
+      if (request === this._stateRequest) this._applyState(state);
+    } catch (error) {
+      if (request !== this._stateRequest) return;
+      this._teardownFeed();
+      this._error = error.message || String(error);
+      this._retryFeed(5000);
     }
   }
 
-  // переключение активной колонки (мультирум)
-  _selectDevice(entryId) {
-    if (entryId === this._entryId) return;
-    this._entryId = entryId;
-    this._state = null;
+  _selectDevice(entryId = null, pairId = null) {
+    if (entryId === this._entryId && pairId === this._pairId) return;
     this._teardownFeed();
-    this._ensureFeed();
+    this._entryId = entryId;
+    this._pairId = pairId;
     this._onDeviceSelected(entryId);
+    this._ensureFeed();
   }
 
   _onDeviceSelected(_entryId) {}
@@ -158,13 +250,14 @@ export class SboomFeedBase extends LitElement {
   }
 
   async _onSeek(e) {
-    if (!this.hass) return;
+    const target = this.targetFields();
+    if (!this.hass || !target?.entry_id || this.isConnected === false) return;
     try {
       await this.hass.callWS({
         type: "sboom/command",
         action: "seek",
         value: Math.round(e.detail.value),
-        entry_id: this._entryId,
+        ...target,
       });
     } catch (err) {
       this._onToast({

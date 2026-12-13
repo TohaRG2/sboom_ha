@@ -26,6 +26,7 @@ def stereo_pair():
             track=make_track(playing=False),
             state=SpeakerState(device=DeviceState(
                 stereo_pair_active=True,
+                multiroom_mode="NONE",
                 stereo_pair_channel=channel,
                 stereo_pair_device=peer,
             )),

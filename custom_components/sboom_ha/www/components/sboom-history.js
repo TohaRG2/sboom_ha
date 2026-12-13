@@ -1,9 +1,11 @@
 /** Personal successful launches, persisted by Home Assistant. */
 import { LitElement, html, css, nothing } from "../lit-base.js";
+import { targetFields } from "./sboom-target.js";
 
 class SboomHistory extends LitElement {
   static properties = {
-    hass: { type: Object }, entryId: { type: String }, refreshToken: { type: Number },
+    hass: { type: Object }, entryId: { type: String }, pairId: { type: String },
+    startBlocked: { type: Boolean }, refreshToken: { type: Number },
     _items: { state: true }, _order: { state: true }, _busy: { state: true },
     _error: { state: true }, _confirmClear: { state: true },
     _scope: { state: true },
@@ -13,6 +15,7 @@ class SboomHistory extends LitElement {
     super();
     this.hass = null;
     this.entryId = null;
+    this.pairId = null;
     this.refreshToken = 0;
     this._items = [];
     this._order = "recent";
@@ -46,14 +49,17 @@ class SboomHistory extends LitElement {
       }
       return;
     }
-    if (user !== this._loadedUser || changed.has("entryId") || changed.has("refreshToken")) {
-      if (user !== this._loadedUser) this._items = [];
+    const targetChanged = changed.has("entryId") || changed.has("pairId");
+    if (user !== this._loadedUser || targetChanged || changed.has("refreshToken")) {
+      if (user !== this._loadedUser || targetChanged) this._items = [];
       this._load();
     }
   }
 
   async _load() {
-    if (!this.hass?.user?.id) return;
+    const target = targetFields(this.entryId, this.pairId);
+    if (!this.hass?.user?.id || (this.pairId && !target)) return;
+    const pair = this.pairId;
     const request = ++this._requestId;
     const user = this.hass.user.id;
     const entry = this.entryId;
@@ -63,7 +69,8 @@ class SboomHistory extends LitElement {
     this._busy = true;
     this._error = "";
     try {
-      const result = await this.hass.callWS({ type: "sboom/history", order: this._order, scope, entry_id: entry });
+      const result = await this.hass.callWS({ type: "sboom/history", order: this._order, scope, ...target });
+      if (pair !== this.pairId) return;
       if (request !== this._requestId || user !== this.hass?.user?.id || entry !== this.entryId || scope !== this._scope) return;
       this._items = Array.isArray(result?.items) ? result.items : [];
     } catch (error) {
@@ -74,7 +81,7 @@ class SboomHistory extends LitElement {
   }
 
   async _clear() {
-    if (this._busy || !this.hass?.user?.id) return;
+    if (this.pairId || this._busy || !this.hass?.user?.id) return;
     if (!this._confirmClear) { this._confirmClear = true; return; }
     const request = ++this._requestId;
     const user = this.hass.user.id;
@@ -95,7 +102,7 @@ class SboomHistory extends LitElement {
   }
 
   _play(item) {
-    if (this._busy || item.playable === false || ["bluetooth", "radio"].includes(item.kind)) return;
+    if (this.startBlocked || this._busy || item.playable === false || ["bluetooth", "radio"].includes(item.kind)) return;
     this.dispatchEvent(new CustomEvent("history-play", { detail: item, bubbles: true, composed: true }));
   }
 
@@ -116,21 +123,21 @@ class SboomHistory extends LitElement {
       <button aria-pressed=${String(this._scope === "played")} @click=${() => this._setScope("played")}>Прослушанные</button>
       <button aria-pressed=${String(this._scope === "launches")} @click=${() => this._setScope("launches")}>Мои запуски</button>
     </div>
-    <p class="hint">${this._scope === "played" ? "Общая история выбранной колонки: музыка, запущенная из любого источника." : "Ваши успешные запуски из панели и сервиса Home Assistant."}</p>
+    <p class="hint">${this._scope === "played" ? (this.pairId ? "История колонки, от которой получен текущий трек стереопары." : "Общая история выбранной колонки: музыка, запущенная из любого источника.") : "Ваши успешные запуски из панели и сервиса Home Assistant."}</p>
     <div class="toolbar">
       <div class="orders" role="group" aria-label="Порядок истории">
         <button aria-pressed=${String(this._order === "recent")} ?disabled=${this._busy} @click=${() => this._sort("recent")}>Недавние</button>
         <button aria-pressed=${String(this._order === "frequent")} ?disabled=${this._busy} @click=${() => this._sort("frequent")}>Частые</button>
       </div>
-      ${this._items.length ? html`<button class="clear" ?disabled=${this._busy} @click=${this._clear}>
+      ${!this.pairId && this._items.length ? html`<button class="clear" ?disabled=${this._busy} @click=${this._clear}>
         ${this._confirmClear ? "Подтвердить очистку" : this._scope === "played" ? "Очистить историю колонки" : "Очистить мои запуски"}</button>` : nothing}
-      ${this._confirmClear ? html`<button @click=${() => { this._confirmClear = false; }}>Отмена</button>` : nothing}
+      ${!this.pairId && this._confirmClear ? html`<button @click=${() => { this._confirmClear = false; }}>Отмена</button>` : nothing}
     </div>
     ${this._error ? html`<p class="error" role="alert">${this._error} <button @click=${this._load}>Повторить</button></p>` : nothing}
     ${this._busy ? html`<p role="status">Загрузка истории…</p>` : nothing}
     ${!this._items.length && !this._busy && !this._error ? html`<p class="empty">${this._scope === "played" ? "Здесь появятся треки, которые играет эта колонка." : "Здесь появятся ваши запуски из каталога. Найдите музыку и нажмите «Слушать»."}</p>` : nothing}
     <ul>${this._items.map((item) => html`<li>
-      <button class="item" ?disabled=${this._busy || !this.entryId || item.playable === false} @click=${() => this._play(item)} aria-label=${item.playable === false ? item.title : `Слушать ${item.title || item.id}`}>
+      <button class="item" ?disabled=${this.startBlocked || this._busy || !targetFields(this.entryId, this.pairId) || item.playable === false} @click=${() => this._play(item)} aria-label=${item.playable === false ? item.title : `Слушать ${item.title || item.id}`}>
         ${item.cover_url ? html`<img src=${item.cover_url} alt="" loading="lazy" />` : html`<span class="art" aria-hidden="true">♪</span>`}
         <span class="meta"><strong>${item.title || item.id}</strong><span>${item.subtitle || item.kind}${item.playable === false ? (item.kind === "bluetooth" ? " · Bluetooth" : " · Радио") : ""}</span></span>
         ${this._order === "frequent" ? html`<span class="count">${item.count}×</span>` : nothing}

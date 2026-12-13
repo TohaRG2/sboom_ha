@@ -14,7 +14,8 @@ function component(file, tag) {
     .replace(/^import .*;\s*$/gm, "")
     .replace(/^const _historyVersion = .*;\s*$/gm, "")
     .replace(/^await import\(.*;\s*$/gm, "");
-  vm.runInNewContext(code, {
+  const targets = readFileSync(new URL("../../custom_components/sboom_ha/www/components/sboom-target.js", import.meta.url), "utf8").replace(/^export /gm, "");
+  vm.runInNewContext(targets + "\n" + code, {
     LitElement: Element, html: (strings, ...values) => ({ strings, values }),
     css: (strings) => strings.join(""), nothing: null, CustomEvent,
     customElements: { define: (name, klass) => registry.set(name, klass), get: (name) => registry.get(name) },

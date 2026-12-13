@@ -37,6 +37,7 @@ from .coordinator import COMMAND_SPECS, PlaybackRejectedError, SboomCoordinator
 from .helpers import cover_url, sber_device_id
 from .play_history import async_get_play_history, async_record_play
 from .stereo import StereoPlaybackError, stereo_attributes
+from .stereo_player import StereoTarget, stereo_registry
 from .zvuk_client import ZvukClient
 
 if TYPE_CHECKING:
@@ -133,10 +134,51 @@ def _serialize_state(state: SpeakerState | None) -> dict[str, Any] | None:
 # ─────────────────────────── команды ──────────────────────────────────────
 
 
+def _resolve_target(
+    hass: HomeAssistant, connection: websocket_api.ActiveConnection, msg: dict[str, Any],
+) -> SboomCoordinator | StereoTarget | None:
+    """Keep legacy automatic selection only for requests without an explicit pair."""
+    if "pair_id" in msg:
+        uid = msg["pair_id"]
+        if "entry_id" in msg or not isinstance(uid, str) or not uid.strip():
+            connection.send_error(msg["id"], "invalid_args", "Укажите одну цель воспроизведения.")
+            return None
+        target = stereo_registry(hass).resolve_target(uid)
+        if not target:
+            connection.send_error(msg["id"], "stereo_pair_unavailable", "Стереопара недоступна.")
+        return target
+    coordinator = _get_coordinator(hass, msg.get("entry_id"))
+    if coordinator is None:
+        connection.send_error(msg["id"], "not_loaded", "Integration not loaded")
+    return coordinator
+
+
+def _read_source(
+    hass: HomeAssistant, connection: websocket_api.ActiveConnection, msg: dict[str, Any],
+) -> SboomCoordinator | None:
+    target = _resolve_target(hass, connection, msg)
+    if not isinstance(target, StereoTarget):
+        return target
+    source = target.source
+    if not source:
+        connection.send_error(msg["id"], "stereo_source_unknown", "Нет актуального трека пары.")
+    return source
+
+
 def _state_payload(
-    hass: HomeAssistant, coordinator: SboomCoordinator
+    hass: HomeAssistant, coordinator: SboomCoordinator | StereoTarget
 ) -> dict[str, Any]:
     """JSON-safe снимок состояния колонки для панели (state + now-playing)."""
+    if isinstance(coordinator, StereoTarget):
+        source = coordinator.source
+        return {
+            "pair_id": coordinator.pair_id,
+            "connected": all(c.connected for c in coordinator.members),
+            "version": hass.data.get(f"{DOMAIN}_version"),
+            "state": None,
+            "track": _serialize_track(source.track, source.current_cover()) if source else None,
+            "stereo": coordinator.attributes(),
+        }
     return {
         "connected": coordinator.connected,
         "version": hass.data.get(f"{DOMAIN}_version"),
@@ -151,7 +193,9 @@ def _speaker_display_name(hass: HomeAssistant, entry: ConfigEntry) -> str:
     names = []
     registry = er.async_get(hass)
     for entity in er.async_entries_for_config_entry(registry, entry.entry_id):
-        if not entity.entity_id.startswith("media_player."):
+        if not entity.entity_id.startswith("media_player.") or str(
+            getattr(entity, "unique_id", "")
+        ).startswith("sboom_ha_stereo_"):
             continue
         state = hass.states.get(entity.entity_id)
         if state is not None:
@@ -207,12 +251,17 @@ def ws_devices(
             index += 1
         device["name"] = name
         used_names.add(name)
-    connection.send_result(msg["id"], {"devices": devices})
+    pairs = [target.describe() for target in stereo_registry(hass).targets()]
+    if len(pairs) > 1:
+        for pair in pairs:
+            pair["name"] += f' ({pair["pair_id"][-6:]})'
+    connection.send_result(msg["id"], {"devices": devices, "pairs": pairs})
 
 
 @websocket_api.websocket_command(
     {
         vol.Required("type"): "sboom/state",
+        vol.Optional("pair_id"): str,
         vol.Optional("entry_id"): vol.Any(str, None),
     }
 )
@@ -223,9 +272,8 @@ def ws_state(
     msg: dict[str, Any],
 ) -> None:
     """Текущее состояние колонки: now-playing + громкость (разовый запрос)."""
-    coordinator = _get_coordinator(hass, msg.get("entry_id"))
+    coordinator = _resolve_target(hass, connection, msg)
     if coordinator is None:
-        connection.send_error(msg["id"], "not_loaded", "Integration not loaded")
         return
     connection.send_result(msg["id"], _state_payload(hass, coordinator))
 
@@ -233,6 +281,7 @@ def ws_state(
 @websocket_api.websocket_command(
     {
         vol.Required("type"): "sboom/subscribe",
+        vol.Optional("pair_id"): str,
         vol.Optional("entry_id"): vol.Any(str, None),
     }
 )
@@ -242,51 +291,53 @@ def ws_subscribe(
     connection: websocket_api.ActiveConnection,
     msg: dict[str, Any],
 ) -> None:
-    """Push-подписка на состояние колонки.
-
-    Регистрирует слушателя координатора: тот шлёт `async_update_listeners()`
-    на КАЖДОМ push-обновлении от колонки (смена трека, play/pause, громкость),
-    и панель получает свежее состояние мгновенно — без 5-сек поллинга.
-    Сразу после подписки отправляется текущее состояние.
-    """
-    coordinator = _get_coordinator(hass, msg.get("entry_id"))
-    if coordinator is None:
-        connection.send_error(msg["id"], "not_loaded", "Integration not loaded")
+    """Follow both members until the selected topology changes or a connection stops."""
+    target = _resolve_target(hass, connection, msg)
+    if target is None:
         return
+    registry = stereo_registry(hass)
+    ended = False
+
+    @callback
+    def _emit(payload: dict[str, Any]) -> None:
+        connection.send_message(websocket_api.event_message(msg["id"], payload))
+
+    @callback
+    def _changed() -> None:
+        nonlocal ended
+        if not ended:
+            ended = True
+            _emit({"topology_changed": True})
 
     @callback
     def _forward() -> None:
-        connection.send_message(
-            websocket_api.event_message(
-                msg["id"], _state_payload(hass, coordinator)
-            )
-        )
+        if ended:
+            return
+        if isinstance(target, StereoTarget) and registry.resolve_target(target.pair_id) != target:
+            _changed()
+            return
+        _emit(_state_payload(hass, target))
 
     @callback
     def _on_stop() -> None:
-        # Координатор останавливается (reload/unload entry) — терминальное
-        # событие, по которому фронтенд переподписывается на новый инстанс
-        # (иначе подписка замирала бы на мёртвом координаторе — аудит #32).
-        connection.send_message(
-            websocket_api.event_message(msg["id"], {"terminated": True})
-        )
+        nonlocal ended
+        if not ended:
+            ended = True
+            _emit({"terminated": True})
 
-    unsub_update = coordinator.async_add_listener(_forward)
-    unsub_stop = coordinator.async_add_stop_listener(_on_stop)
-    # Блокировка зависит и от партнёра; обновление его трека должно сразу
-    # дойти до выбранной колонки в панели. Новые entries попадут при resubscribe.
-    peer_unsubscribers = []
+    removers = [registry.watch(_changed)]
     for _, peer in iter_coordinators(hass):
-        if peer is not coordinator:
-            peer_unsubscribers.append(peer.async_add_listener(_forward))
-            peer_unsubscribers.append(peer.async_add_stop_listener(_forward))
+        selected = peer in target.members if isinstance(target, StereoTarget) else peer is target
+        removers.append(peer.async_add_listener(_forward))
+        removers.append(peer.async_add_stop_listener(_on_stop if selected else _forward))
 
     @callback
     def _unsubscribe() -> None:
-        unsub_update()
-        unsub_stop()
-        for unsubscribe in peer_unsubscribers:
-            unsubscribe()
+        nonlocal ended
+        ended = True
+        for remove in removers:
+            remove()
+        removers.clear()
 
     connection.subscriptions[msg["id"]] = _unsubscribe
     connection.send_result(msg["id"])
@@ -394,6 +445,7 @@ async def ws_release(
             vol.Optional("subtitle"): vol.All(str, vol.Length(max=512)),
             vol.Optional("cover_url"): vol.All(str, vol.Length(max=2048)),
         },
+        vol.Optional("pair_id"): str,
         vol.Optional("entry_id"): vol.Any(str, None),
     }
 )
@@ -404,9 +456,8 @@ async def ws_play(
     msg: dict[str, Any],
 ) -> None:
     """Проиграть контент на колонке по deeplink / zvuk-URL / (id + kind|pt)."""
-    coordinator = _get_coordinator(hass, msg.get("entry_id"))
-    if coordinator is None:
-        connection.send_error(msg["id"], "not_loaded", "Integration not loaded")
+    target = _resolve_target(hass, connection, msg)
+    if target is None:
         return
 
     deeplink: str | None = msg.get("deeplink")
@@ -445,7 +496,13 @@ async def ws_play(
         return
 
     try:
-        response = await coordinator.async_play_deeplink(deeplink)
+        if isinstance(target, StereoTarget):
+            response = await target.command_route().async_play_deeplink(deeplink, pair_id=target.pair_id)
+        else:
+            response = await target.async_play_deeplink(deeplink)
+    except TimeoutError:
+        connection.send_error(msg["id"], "command_timeout", "Колонка не ответила вовремя.")
+        return
     except StereoPlaybackError as exc:
         connection.send_error(msg["id"], exc.code, str(exc))
         return
@@ -457,7 +514,7 @@ async def ws_play(
         connection.send_error(msg["id"], "command_failed", str(exc))
         return
     if not response:
-        connection.send_error(msg["id"], "command_rejected", "Speaker rejected playback")
+        connection.send_error(msg["id"], "command_rejected", "Колонка отклонила запуск.")
         return
     user_id = getattr(getattr(connection, "user", None), "id", None)
     if user_id:
@@ -526,6 +583,7 @@ async def ws_track_meta(
         vol.Required("type"): "sboom/command",
         vol.Required("action"): vol.In(sorted(COMMAND_SPECS)),
         vol.Optional("value"): vol.Any(int, float, bool, str),
+        vol.Optional("pair_id"): str,
         vol.Optional("entry_id"): vol.Any(str, None),
     }
 )
@@ -541,13 +599,23 @@ async def ws_command(
     (аудит #18): optimistic-патч и refresh-политика — там, панель получает
     мгновенное обновление через async_update_listeners.
     """
-    coordinator = _get_coordinator(hass, msg.get("entry_id"))
-    if coordinator is None:
-        connection.send_error(msg["id"], "not_loaded", "Integration not loaded")
+    target = _resolve_target(hass, connection, msg)
+    if target is None:
         return
 
     try:
-        await coordinator.async_execute(msg["action"], msg.get("value"))
+        if isinstance(target, StereoTarget):
+            if msg["action"] not in ("play", "pause"):
+                raise ValueError("Для этой команды выберите отдельную колонку.")
+            await target.command_route().async_execute(msg["action"], pair_id=target.pair_id)
+        else:
+            await target.async_execute(msg["action"], msg.get("value"))
+    except TimeoutError:
+        connection.send_error(msg["id"], "command_timeout", "Колонка не ответила вовремя.")
+        return
+    except PlaybackRejectedError as exc:
+        connection.send_error(msg["id"], "command_rejected", str(exc))
+        return
     except StereoPlaybackError as exc:
         connection.send_error(msg["id"], exc.code, str(exc))
         return
@@ -564,6 +632,7 @@ async def ws_command(
 @websocket_api.websocket_command(
     {
         vol.Required("type"): "sboom/queue",
+        vol.Optional("pair_id"): str,
         vol.Optional("entry_id"): vol.Any(str, None),
     }
 )
@@ -579,9 +648,8 @@ async def ws_queue(
     Звука одним batch-запросом. Переключение на трек делается панелью через
     ``sboom/play`` с этим track_id (pt=track).
     """
-    coordinator = _get_coordinator(hass, msg.get("entry_id"))
+    coordinator = _read_source(hass, connection, msg)
     if coordinator is None:
-        connection.send_error(msg["id"], "not_loaded", "Integration not loaded")
         return
     try:
         queue = await coordinator.client.get_queue()
@@ -660,13 +728,14 @@ def _history_user(connection: websocket_api.ActiveConnection, msg_id: int) -> st
 def _history_scope(hass: HomeAssistant, connection: websocket_api.ActiveConnection,
                    msg: dict[str, Any], user_id: str) -> str | None:
     if msg.get("scope", "launches") == "launches":
+        if "pair_id" in msg and _resolve_target(hass, connection, msg) is None:
+            return None
         return user_id
     if msg.get("scope") != "played":
         connection.send_error(msg["id"], "invalid_args", "Unknown history scope")
         return None
-    coordinator = _get_coordinator(hass, msg.get("entry_id"))
+    coordinator = _read_source(hass, connection, msg)
     if coordinator is None:
-        connection.send_error(msg["id"], "not_loaded", "Integration not loaded")
         return None
     return f"speaker:{coordinator.entry.entry_id}"
 
@@ -676,6 +745,7 @@ def _history_scope(hass: HomeAssistant, connection: websocket_api.ActiveConnecti
         vol.Required("type"): "sboom/history",
         vol.Optional("order", default="recent"): vol.In(("recent", "frequent")),
         vol.Optional("scope", default="launches"): vol.In(("launches", "played")),
+        vol.Optional("pair_id"): str,
         vol.Optional("entry_id"): vol.Any(str, None),
     }
 )
@@ -692,7 +762,7 @@ async def ws_history(
         return
     try:
         if msg.get("scope") == "played":
-            await _get_coordinator(hass, msg.get("entry_id")).async_flush_listening()
+            await _get_coordinator(hass, scope.removeprefix("speaker:")).async_flush_listening()
         history = await async_get_play_history(hass)
         items = await history.async_list(scope, msg.get("order", "recent"))
     except Exception as exc:
@@ -711,6 +781,9 @@ async def ws_history_clear(
     hass: HomeAssistant, connection: websocket_api.ActiveConnection, msg: dict[str, Any]
 ) -> None:
     """Clear this user's history without touching other users."""
+    if "pair_id" in msg:
+        connection.send_error(msg["id"], "invalid_args", "Выберите отдельную колонку.")
+        return
     user_id = _history_user(connection, msg["id"])
     if user_id is None:
         return
