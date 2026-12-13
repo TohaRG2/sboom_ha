@@ -102,6 +102,49 @@ def test_active_metadata_and_disabled_start_on_both_playing(live):
     assert client.send_result.call_args.args[1]["stereo"]["stereo_playback_block_code"] == "stereo_pair_conflict"
 
 
+@pytest.mark.parametrize("ended", [True, False])
+async def test_pair_can_start_after_slave_keeps_playing_flag_at_end(live, monkeypatch, ended):
+    hass, slave, master, added = live
+    master.track = make_track(playing=False, position_sec=101, duration_sec=101)
+    slave.track = make_track(playing=True, position_sec=101 if ended else 100, duration_sec=101)
+    client = connection()
+    ws.ws_state(hass, client, {"id": 3, "pair_id": PAIR_ID})
+    payload = client.send_result.call_args.args[1]
+    assert payload["track"]["playing"] is not ended
+    assert payload["stereo"]["stereo_playback_blocked"] is not ended
+    assert (added[-1].state == "paused") is ended
+    native = AsyncMock(return_value=True)
+    monkeypatch.setattr(coordinator, "send_play_deeplink", native)
+    await ws.ws_play(hass, client, {"id": 4, "pair_id": PAIR_ID, "deeplink": URL})
+    if ended:
+        native.assert_awaited_once_with(master.client, URL)
+    else:
+        native.assert_not_awaited()
+        assert client.send_error.call_args.args[1] == "stereo_partner_busy"
+
+
+@pytest.mark.parametrize("case", ["buffering", "unknown", "different", "live", "roles", "early"])
+async def test_end_of_queue_exception_requires_matching_confirmed_reports(live, case):
+    hass, slave, master, _ = live
+    master.track = make_track(playing=False, position_sec=101, duration_sec=101)
+    slave.track = make_track(playing=True, position_sec=101, duration_sec=101)
+    if case == "buffering":
+        slave.track.buffering = True
+    if case == "unknown":
+        master.track.playing_known = False
+    if case == "different":
+        slave.track.track_id = "another"
+    if case == "live":
+        master.track.duration_sec = slave.track.duration_sec = None
+    if case == "roles":
+        master.device_state.multiroom_mode = slave.device_state.multiroom_mode = "NONE"
+    if case == "early":
+        master.track.position_sec = 100
+    client = connection()
+    ws.ws_state(hass, client, {"id": 3, "pair_id": PAIR_ID})
+    assert client.send_result.call_args.args[1]["stereo"]["stereo_playback_blocked"]
+
+
 @pytest.mark.parametrize("target", [{"pair_id": ""}, {"pair_id": "f" * 24},
                                     {"pair_id": PAIR_ID, "entry_id": "native-a"}])
 async def test_invalid_pair_address_never_uses_first_device(live, target, monkeypatch):

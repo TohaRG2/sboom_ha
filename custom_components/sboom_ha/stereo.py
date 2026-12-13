@@ -328,6 +328,25 @@ def pair_route_error(
     return None
 
 
+def pair_track_finished(master: SboomCoordinator, slave: SboomCoordinator) -> bool:
+    """R2 can leave SLAVE playing after MASTER has stopped at the end of the queue."""
+    if (master.device_state.multiroom_mode != "MASTER"
+            or slave.device_state.multiroom_mode != "SLAVE"):
+        return False
+    first, second = master.track, slave.track
+    if not first or not second or first.playing or not second.playing:
+        return False
+    # Compare reported positions, never the extrapolated progress shown by HA.
+    duration = first.duration_sec
+    return bool(
+        first.playing_known and second.playing_known
+        and not first.buffering and not second.buffering
+        and _text(first.track_id) and first.track_id == second.track_id
+        and duration and duration > 0 and duration == second.duration_sec
+        and first.position_sec == duration and second.position_sec == duration
+    )
+
+
 def _playback_error(
     coord: SboomCoordinator,
     info: StereoPairInfo,
@@ -366,6 +385,7 @@ def _playback_error(
         and getattr(partner, "connected", False)
         and not replacing
         and (getattr(track, "playing", False) or getattr(track, "buffering", False))
+        and not (pair_target and pair_track_finished(coord, partner))
     ):
         return StereoPlaybackError(
             "stereo_partner_busy",
@@ -446,7 +466,8 @@ def replaceable_track_id(coord: SboomCoordinator, pair_id: str) -> str | None:
             or partner.device_state.multiroom_mode != "SLAVE"):
         return None
     tracks = (coord.track, partner.track)
-    if not all(t and t.playing and not t.buffering for t in tracks):
+    if not (pair_track_finished(coord, partner)
+            or all(t and t.playing and not t.buffering for t in tracks)):
         return None
     track_id = _text(coord.track.track_id)
     return track_id if track_id and track_id == partner.track.track_id else None

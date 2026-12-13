@@ -78,7 +78,8 @@ test("Panel keeps the missing pair selected and never starts on a surviving spea
   panel._idle = true;
   panel._picker = true;
   assert.equal(panel._state.track.title, "На правой");
-  assert.doesNotMatch(flatten(panel.render()), /sboom-bluetooth|sboom-equalizer/);
+  assert.doesNotMatch(flatten(panel.render()), /sboom-bluetooth/);
+  assert.match(flatten(panel.render()), new RegExp(`<sboom-equalizer[^>]*\\.pairId=${id}`));
   assert.match(flatten(panel.render()), /Окно.*Стол/s);
   api.calls.length = 0;
   await panel._onSeek({ detail: { value: 7 } });
@@ -89,6 +90,7 @@ test("Panel keeps the missing pair selected and never starts on a surviving spea
   sub.cb(state);
   assert.equal(sub.active, false);
   assert.equal(panel._state, null);
+  assert.doesNotMatch(flatten(panel.render()), /sboom-bluetooth|sboom-equalizer/);
   assert.equal(panel.targetFields(), null);
   assert.match(flatten(panel.render()), /Стереопара недоступна/);
   assert.doesNotMatch(flatten(panel.render()), /sboom-controls|sboom-browse/);

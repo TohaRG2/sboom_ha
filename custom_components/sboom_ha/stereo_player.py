@@ -27,6 +27,7 @@ from .stereo import (
     pair_digest,
     pair_route_error,
     pair_start_error,
+    pair_track_finished,
     replaceable_track_id,
     resolve_stereo,
     stereo_attributes,
@@ -65,6 +66,10 @@ def metadata_source(
         coord for coord in members
         if coord.connected and coord.track and not _playback_stale(coord, now)
     ]
+    if len(fresh) == 2:
+        for master, slave in (fresh, fresh[::-1]):
+            if pair_track_finished(master, slave):
+                return master
     playing = [coord for coord in fresh if _active(coord)]
     if len({c.track.track_id for c in playing if c.track.track_id}) > 1:
         return None

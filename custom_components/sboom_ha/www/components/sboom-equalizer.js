@@ -30,6 +30,7 @@ class SboomEqualizer extends LitElement {
     return {
       hass: { type: Object },
       serial: { type: String },
+      pairId: { type: String },
       _expanded: { state: true },
     };
   }
@@ -48,14 +49,15 @@ class SboomEqualizer extends LitElement {
   // собираем ВСЕ устройства с этим serial, а сущности sberhome ищем по всем.
   get _haDeviceIds() {
     const devices = this.hass?.devices;
-    if (!devices || !this.serial) return [];
+    if (!devices || !(this.pairId || this.serial)) return [];
     const ids = [];
     for (const id in devices) {
       const idents = devices[id].identifiers || [];
       if (
         idents.some(
-          (p) =>
-            (p[0] === MERGE_DOMAIN || p[0] === SBERHOME) && p[1] === this.serial
+          ([domain, id]) => this.pairId
+            ? domain === "sber_stereo_pair" && id === this.pairId
+            : (domain === MERGE_DOMAIN || domain === SBERHOME) && id === this.serial
         )
       ) {
         ids.push(id);
@@ -82,7 +84,7 @@ class SboomEqualizer extends LitElement {
     const res = { enabled: null, preset: null, bands: [], toggles: [] };
     for (const eid of this._sberhomeEntities) {
       const st = this.hass.states[eid];
-      if (!st) continue;
+      if (!st || st.state === "unavailable") continue;
       const a = st.attributes || {};
       const domain = eid.split(".")[0];
       if (a.eq_group) {
@@ -101,7 +103,6 @@ class SboomEqualizer extends LitElement {
         const opts = a.options || [];
         const usable =
           reg?.entity_category !== "diagnostic" &&
-          st.state !== "unavailable" &&
           (domain === "switch" || opts.length > 0);
         if (usable) res.toggles.push({ eid, domain });
       }
@@ -155,7 +156,7 @@ class SboomEqualizer extends LitElement {
             <path d="M5 3v4m0 4v10M12 3v10m0 4v4M19 3v4m0 4v10"/>
             <circle cx="5" cy="9" r="2"/><circle cx="12" cy="15" r="2"/><circle cx="19" cy="9" r="2"/>
           </svg>
-          Звук колонки
+          ${this.pairId ? "Звук стереопары" : "Звук колонки"}
           <svg class="chevron" viewBox="0 0 24 24" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>
         </button>
         ${this._expanded

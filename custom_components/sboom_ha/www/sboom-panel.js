@@ -508,11 +508,12 @@ class SboomPanel extends SboomFeedBase {
           ></sboom-stereo>
 
           <!-- параметры звука — прямо под карточкой с обложкой -->
-          ${ready && this._entryId ? html`<sboom-equalizer
+          ${ready ? html`<sboom-equalizer
             .hass=${this.hass}
+            .pairId=${this._pairId}
             .serial=${this._serial}
-          ></sboom-equalizer>
-          <sboom-bluetooth
+          ></sboom-equalizer>` : nothing}
+          ${ready && this._entryId ? html`<sboom-bluetooth
             .hass=${this.hass}
             .entryId=${this._entryId}
             .connected=${!!connected}
