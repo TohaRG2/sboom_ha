@@ -8,6 +8,7 @@ from __future__ import annotations
 import json
 import logging
 import re
+from dataclasses import replace
 from typing import Any
 
 from ._models import BluetoothDevice, DeviceState, QueueTrack, SpeakerState, TrackInfo
@@ -43,12 +44,34 @@ def _extract_json_object(s: str, start: int) -> str | None:
     return None
 
 
+_STEREO_FIELDS = frozenset(
+    {"multiroom_mode", "stereo_pair_active", "stereo_pair_channel", "stereo_pair_device"}
+)
+_INVALID_STEREO_FIELDS = frozenset(
+    {"invalid_stereo_pair_active", "invalid_stereo_pair_channel", "invalid_stereo_pair_device",
+     "invalid_multiroom_mode"}
+)
+_STEREO_PARTNER_MAX_LENGTH = 256
+_DEVICE_STATE_KEYS = frozenset(
+    {
+        "capabilities_state", "alarm", "deviceSleep", "multiroom", "sbercast",
+        "deviceGroups", "deviceSelector", "background_apps", "assistant",
+        "proactivityNotification", "subscrDeviceInfo", "network", "homeSecurity",
+        "morning_show", "time", "timesync", "user_settings", "device_segments",
+        "current_app", "reminders", "location",
+    }
+)
+
+
 def parse_device_state(data: dict[str, Any]) -> DeviceState:
     """Извлекает подсистемы устройства из распарсенного JSON GET_STATE.
 
-    Каждый доступ защищён: отсутствующая подсистема → соответствующие поля None.
+    Отсутствующая подсистема оставляет соответствующие поля None. Для stereo
+    дополнительно сохраняется presence валидных полей: merge отличает пропуск
+    или неверный тип от явного удаления конфигурации.
     """
     ds = DeviceState()
+    stereo_present: set[str] = set()
 
     led = (data.get("capabilities_state") or {}).get("led_display") or {}
     ds.led_brightness = led.get("brightness")
@@ -73,13 +96,41 @@ def parse_device_state(data: dict[str, Any]) -> DeviceState:
 
     multiroom = data.get("multiroom")
     if isinstance(multiroom, dict):
-        ds.multiroom_mode = multiroom.get("mode")
+        mode = multiroom.get("mode")
+        # Native mode strings are not a confirmed enum; only validate their type.
+        if "mode" in multiroom and (mode is None or isinstance(mode, str)):
+            ds.multiroom_mode = mode
+            stereo_present.add("multiroom_mode")
+        elif "mode" in multiroom:
+            stereo_present.add("invalid_multiroom_mode")
         sp = multiroom.get("stereoPair")
         if isinstance(sp, dict):
-            ds.stereo_pair_active = sp.get("active")
-            # channelFromConfig/pairDeviceFromConfig — "" когда не в паре.
-            ds.stereo_pair_channel = sp.get("channelFromConfig") or None
-            ds.stereo_pair_device = sp.get("pairDeviceFromConfig") or None
+            active = sp.get("active")
+            if isinstance(active, bool):
+                ds.stereo_pair_active = active
+                stereo_present.add("stereo_pair_active")
+            elif "active" in sp:
+                stereo_present.add("invalid_stereo_pair_active")
+            # Empty strings/null explicitly clear configuration. Malformed values
+            # are absent updates and cannot remove previously trusted topology.
+            if "channelFromConfig" in sp:
+                channel = sp["channelFromConfig"]
+                if isinstance(channel, str):
+                    channel = channel.strip().lower() or None
+                if channel is None or channel in ("left", "right"):
+                    ds.stereo_pair_channel = channel
+                    stereo_present.add("stereo_pair_channel")
+                else:
+                    stereo_present.add("invalid_stereo_pair_channel")
+            if "pairDeviceFromConfig" in sp:
+                partner = sp["pairDeviceFromConfig"]
+                if isinstance(partner, str) and len(partner) <= _STEREO_PARTNER_MAX_LENGTH:
+                    ds.stereo_pair_device = partner.strip() or None
+                    stereo_present.add("stereo_pair_device")
+                elif partner is None:
+                    stereo_present.add("stereo_pair_device")
+                else:
+                    stereo_present.add("invalid_stereo_pair_device")
 
     # Слой связки устройств (SberCast / device-selector-группы / саундбар).
     # Пуст на одиночной колонке; наполняется при farfield/cast/группировке.
@@ -191,7 +242,57 @@ def parse_device_state(data: dict[str, Any]) -> DeviceState:
             ds.location_accuracy = round(acc)
         ds.location_source = location.get("source")
 
+    ds.stereo_fields_present = frozenset(stereo_present)
     return ds
+
+
+def merge_stereo_device_state(
+    old: DeviceState | None, new: DeviceState | None
+) -> DeviceState | None:
+    """Merge absent stereo fields and retain malformed configuration markers.
+
+    Parsed snapshots carry valid field presence, so explicit empty values clear
+    fields while malformed or missing values preserve the last trusted state.
+    An invalid field marker survives until that field is explicitly valid again,
+    including when the first snapshot had no trusted value to preserve.
+    Stored merged snapshots retain valid presence history, so a peer clear stays
+    distinguishable from an unknown startup value after unrelated updates.
+    A manually constructed DeviceState (presence=None) is a complete snapshot.
+    Neither input is mutated.
+    """
+    if new is None:
+        return old
+    if old is None or new.stereo_fields_present is None:
+        return new
+    present = new.stereo_fields_present
+    old_present = (
+        _STEREO_FIELDS if old.stereo_fields_present is None else old.stereo_fields_present
+    )
+    retained_invalid = {
+        marker
+        for marker in old_present & _INVALID_STEREO_FIELDS
+        if marker.removeprefix("invalid_") not in present
+    }
+    missing = _STEREO_FIELDS - present
+    return replace(
+        new,
+        **{name: getattr(old, name) for name in missing},
+        stereo_fields_present=(old_present & _STEREO_FIELDS) | present | retained_invalid,
+    )
+
+
+def state_has_stereo_update(state: SpeakerState) -> bool:
+    """Whether an incoming state contains any valid native stereo/mode fields.
+
+    Check before merging, so retained values do not refresh topology timestamps.
+    Invalid field markers alone never refresh timestamps. Manually constructed
+    device snapshots are complete (presence=None).
+    """
+    device = state.device
+    return device is not None and (
+        device.stereo_fields_present is None
+        or bool(device.stereo_fields_present & _STEREO_FIELDS)
+    )
 
 
 # Медиа-аппы, чей player несёт now-playing (в порядке приоритета).
@@ -250,6 +351,9 @@ def track_from_state(data: dict[str, Any]) -> TrackInfo | None:
     albums = _names(info.get("releases"))
     ti.album = albums[0] if albums else None
     ti.playing = bool(player.get("playing"))
+    ti.playing_known = isinstance(player.get("playing"), bool)
+    if "playingPending" in player:
+        ti.buffering = bool(player["playingPending"])
     ti.station_name = info.get("stationName") or None
     ti.provider = info.get("provider")
     tid = info.get("trackId")
@@ -282,7 +386,8 @@ def parse_state(raw: bytes) -> SpeakerState | None:
     Возвращает None при полном провале разбора (ни JSON, ни volume-regex) —
     чтобы вызывающий НЕ затирал валидный прежний state дефолтами. Поля
     volume_percent/muted остаются None, если в payload их не было; merge с
-    прежним состоянием делает coordinator.
+    прежним состоянием делает coordinator. Если подсистем устройства нет,
+    device остаётся None, в том числе для валидного volume-only JSON.
     """
     st = SpeakerState()
     s = raw.decode("utf-8", errors="ignore")
@@ -327,7 +432,8 @@ def parse_state(raw: bytes) -> SpeakerState | None:
                 st.volume_percent = int(percent)
             if "muted" in volume:
                 st.muted = bool(volume["muted"])
-        st.device = parse_device_state(data)
+        if _DEVICE_STATE_KEYS.intersection(data):
+            st.device = parse_device_state(data)
         return st
 
     # Fallback: битый JSON — regex по volume, как раньше.
@@ -451,6 +557,7 @@ def _parse_playback_status(
     """Статусные поля: в data (push) или в outer player{} (state)."""
     status_src = data if "playing" in data else outer
     ti.playing = bool(status_src.get("playing", False))
+    ti.playing_known = isinstance(status_src.get("playing"), bool)
     ti.shuffle = bool(status_src.get("shuffle", False))
     ti.repeat = status_src.get("repeatType")
 

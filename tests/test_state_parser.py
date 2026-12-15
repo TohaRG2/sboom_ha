@@ -227,10 +227,11 @@ def test_parse_state_device_none_on_broken_json():
 
 
 def test_parse_state_volume_still_works_minimal_payload():
-    """Регрессия: минимальный payload без подсистем — volume парсится, device пустой."""
+    """Минимальный payload обновляет volume, не создавая снимок подсистем."""
     state = parse_state(b'{"volume":{"muted":false,"percent":42}}')
     assert state.volume_percent == 42
     assert state.muted is False
+    assert state.device is None
 
 
 # ─────────── новые подсистемы GET_STATE (0.16.0, схемы из реальных захватов) ───────────

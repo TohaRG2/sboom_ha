@@ -26,6 +26,7 @@ class TrackInfo:
     position_sec: int | None = None
     position_ts_ms: int | None = None  # timestamp когда position был зафиксирован
     playing: bool = False
+    playing_known: bool = True  # Explicit play state is required to infer a stereo pause.
     shuffle: bool = False
     repeat: str | None = None
     explicit: bool = False
@@ -88,6 +89,11 @@ class DeviceState:
     longitude: float | None = None          # location.lon
     location_accuracy: int | None = None    # location.accuracy (метры)
     location_source: str | None = None      # location.source ("wifi")
+    # В parsed snapshot — валидно пришедшие stereo/multiroom поля и внутренние
+    # invalid_stereo_pair_* markers; ошибка держится до валидного update поля.
+    # Merged snapshot сохраняет presence ранее валидных полей, включая clear.
+    # None оставляет вручную созданный DeviceState полным снимком.
+    stereo_fields_present: frozenset[str] | None = field(default=None, repr=False, compare=False)
 
 
 @dataclass

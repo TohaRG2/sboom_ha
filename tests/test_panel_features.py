@@ -3,6 +3,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+from sboom_ha import coordinator as coordinator_module
 from sboom_ha import websocket_api as api
 
 from tests._fakes import build_coordinator
@@ -71,7 +72,7 @@ async def test_play_records_history_only_after_speaker_accepts(monkeypatch, acce
     coord = build_coordinator()
     play = AsyncMock(return_value=accepted)
     record = AsyncMock()
-    monkeypatch.setattr(api, "play_deeplink", play)
+    monkeypatch.setattr(coordinator_module, "send_play_deeplink", play)
     monkeypatch.setattr(api, "async_record_play", record, raising=False)
     conn = connection()
     metadata = {"title": "A song", "subtitle": "Artist"}
@@ -87,7 +88,7 @@ async def test_play_records_history_only_after_speaker_accepts(monkeypatch, acce
 @pytest.mark.asyncio
 async def test_play_success_survives_history_storage_failure(monkeypatch):
     coord = build_coordinator()
-    monkeypatch.setattr(api, "play_deeplink", AsyncMock(return_value=True))
+    monkeypatch.setattr(coordinator_module, "send_play_deeplink", AsyncMock(return_value=True))
     monkeypatch.setattr(api, "async_record_play", AsyncMock(side_effect=OSError("disk full")), raising=False)
     conn = connection()
     await api.ws_play(coord.hass, conn, {"id": 8, "content_id": "42", "kind": "track"})

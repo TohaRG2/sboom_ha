@@ -24,6 +24,7 @@ from ._schedule import next_alarm, next_timer
 from .coordinator import SboomCoordinator
 from .helpers import lyrics_position
 from .lyrics_client import current_line
+from .stereo import stereo_attributes
 
 # Read-only сенсоры, данные из coordinator — параллелизм безразличен.
 PARALLEL_UPDATES = 0
@@ -187,16 +188,7 @@ SENSOR_SPECS: tuple[SboomSensorSpec, ...] = (
         icon="mdi:speaker-multiple",
         entity_category=EntityCategory.DIAGNOSTIC,
         value_fn=lambda c: dev.multiroom_mode if (dev := c.device_state) else None,
-        attrs_fn=lambda c: (
-            {
-                "stereo_pair_active": dev.stereo_pair_active,
-                "stereo_pair_channel": dev.stereo_pair_channel,
-                "stereo_pair_device": dev.stereo_pair_device,
-            }
-            if (dev := c.device_state)
-            and (dev.stereo_pair_active or dev.stereo_pair_channel or dev.stereo_pair_device)
-            else None
-        ),
+        attrs_fn=stereo_attributes,
     ),
     # Межустройственная связка: cast-группы, саундбар, связанные устройства
     # Sber (SberBox/ТВ/колонки). На одиночной колонке = 0; при объединении

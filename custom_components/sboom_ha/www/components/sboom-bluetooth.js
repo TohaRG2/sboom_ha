@@ -1,4 +1,5 @@
 /** Bluetooth actions on the selected speaker, over the existing HA connection. */
+import { disclosureStyles, choiceStyles } from "./sboom-tokens.css.js";
 import { LitElement, html, css, nothing } from "../lit-base.js";
 
 class SboomBluetooth extends LitElement {
@@ -98,11 +99,11 @@ class SboomBluetooth extends LitElement {
         </div>
       </div>
       <div class="actions">
-        <button ?disabled=${this._busy || !this.connected}
+        <button class="action" ?disabled=${this._busy || !this.connected}
           @click=${() => this._request(device.connected ? "disconnect" : "connect", device.mac)}>
           ${device.connected ? "Отключить" : "Подключить"}
         </button>
-        ${paired ? html`<button class="subtle" ?disabled=${this._busy || !this.connected}
+        ${paired ? html`<button class="action subtle" ?disabled=${this._busy || !this.connected}
           @click=${() => this._request("remove", device.mac)}>Забыть</button>` : nothing}
       </div>
     </li>`;
@@ -110,18 +111,16 @@ class SboomBluetooth extends LitElement {
 
   render() {
     return html`<details ?open=${this._open} @toggle=${this._toggle}>
-      <summary>
-        <span class="title">
-          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m7 7 10 10-5 4V3l5 4L7 17"/></svg>
-          Bluetooth
-        </span>
+      <summary class="disclosure">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m7 7 10 10-5 4V3l5 4L7 17"/></svg>
+        Bluetooth
         <svg class="chevron" viewBox="0 0 24 24" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>
       </summary>
       <div class="body" aria-busy=${this._busy ? "true" : "false"}>
         ${!this.connected ? html`<p role="status">Подключите колонку, чтобы управлять Bluetooth.</p>` : nothing}
         <div class="toolbar">
-          <button class="primary" ?disabled=${this._busy || !this.connected} @click=${() => this._request("pair")}>Начать сопряжение</button>
-          <button ?disabled=${this._busy || !this.connected} @click=${() => this._request("scan")}>
+          <button class="action primary" ?disabled=${this._busy || !this.connected} @click=${() => this._request("pair")}>Начать сопряжение</button>
+          <button class="action" ?disabled=${this._busy || !this.connected} @click=${() => this._request("scan")}>
             <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="10.5" cy="10.5" r="6.5"/><path d="m16 16 4 4"/></svg>
             Найти устройства
           </button>
@@ -131,7 +130,7 @@ class SboomBluetooth extends LitElement {
         ${this._notice ? html`<p role="status">${this._notice}</p>` : nothing}
         <div class="list-heading">
           <h3>Сохранённые устройства</h3>
-          <button class="refresh" title="Обновить устройства" aria-label="Обновить устройства"
+          <button class="action refresh" title="Обновить устройства" aria-label="Обновить устройства"
             ?disabled=${this._busy || !this.connected} @click=${() => this._request("status")}>
             <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 7v5h-5M20 12a8 8 0 1 0-2 5M20 7l-2-2"/></svg>
           </button>
@@ -146,6 +145,8 @@ class SboomBluetooth extends LitElement {
   }
 
   static styles = css`
+    ${disclosureStyles}
+    ${choiceStyles}
     :host {
       display: block;
       color: var(--sb-ink);
@@ -154,30 +155,6 @@ class SboomBluetooth extends LitElement {
     }
     * { box-sizing: border-box; }
     details { background: none; border: none; }
-    summary {
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      gap: 12px;
-      min-height: 44px;
-      padding: 10px 4px;
-      border-radius: var(--sb-radius-sm);
-      list-style: none;
-      cursor: pointer;
-      user-select: none;
-    }
-    summary::-webkit-details-marker { display: none; }
-    summary::marker { content: ""; }
-    .title {
-      display: inline-flex;
-      align-items: center;
-      gap: 8px;
-      font-size: 13px;
-      font-weight: 600;
-      letter-spacing: .4px;
-      text-transform: uppercase;
-      color: var(--sb-ink-dim);
-    }
     svg {
       display: block;
       width: 18px;
@@ -189,14 +166,6 @@ class SboomBluetooth extends LitElement {
       stroke-linecap: round;
       stroke-linejoin: round;
     }
-    .chevron {
-      width: 16px;
-      height: 16px;
-      color: var(--sb-ink-faint);
-      transition: transform .2s ease;
-    }
-    details[open] .chevron { transform: rotate(180deg); }
-    summary:hover .title, summary:hover .chevron { color: var(--sb-ink); }
     .body { padding: 4px 4px 14px; }
     .toolbar, .actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
     button {
@@ -204,42 +173,24 @@ class SboomBluetooth extends LitElement {
       align-items: center;
       justify-content: center;
       gap: 6px;
-      min-height: 36px;
       max-width: 100%;
-      padding: 8px 14px;
-      border: 1px solid var(--sb-line);
-      border-radius: 999px;
-      background: transparent;
-      color: var(--sb-ink-dim);
-      font: inherit;
-      font-size: 12px;
-      line-height: 1.4;
-      cursor: pointer;
-      transition: background .15s ease, color .15s ease, border-color .15s ease;
     }
-    button svg { width: 15px; height: 15px; }
-    button:hover:not(:disabled) {
+    button svg { width: 16px; height: 16px; }
+    button.action.primary {
       color: var(--sb-ink);
-      border-color: var(--sb-ink-faint);
-      background: var(--sb-elev-2);
-    }
-    .primary {
-      color: var(--text-primary-color, #fff);
-      background: var(--sb-accent);
+      background: color-mix(in srgb, var(--sb-accent) 15%, var(--sb-elev));
       border-color: var(--sb-accent);
       font-weight: 600;
     }
-    .primary:hover:not(:disabled) {
-      color: var(--text-primary-color, #fff);
-      background: color-mix(in srgb, var(--sb-accent) 85%, var(--sb-ink));
-      border-color: transparent;
+    button.action.primary:hover:not(:disabled) {
+      color: var(--sb-ink);
+      background: color-mix(in srgb, var(--sb-accent) 25%, var(--sb-elev));
+      border-color: var(--sb-accent);
     }
-    button:focus-visible, summary:focus-visible { outline: 2px solid var(--sb-accent); outline-offset: 3px; }
-    button:disabled { opacity: .45; cursor: default; }
-    .subtle { border-color: transparent; color: var(--sb-ink-faint); }
+    .subtle { border-color: transparent; }
     .list-heading { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin: 22px 0 8px; }
     .list-heading h3 { margin: 0; }
-    .refresh { width: 32px; min-height: 32px; flex: none; padding: 7px; border-radius: var(--sb-radius-sm); color: var(--sb-ink-faint); }
+    .refresh { width: var(--sb-button-height); flex: none; padding: 0; }
     h3 {
       margin: 22px 0 8px;
       color: var(--sb-ink-faint);

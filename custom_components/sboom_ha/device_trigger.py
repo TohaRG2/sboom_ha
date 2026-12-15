@@ -18,6 +18,7 @@ from homeassistant.const import (
     CONF_TYPE,
 )
 from homeassistant.core import CALLBACK_TYPE, HomeAssistant
+from homeassistant.exceptions import InvalidDeviceAutomationConfig
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers.trigger import TriggerActionType, TriggerInfo
 from homeassistant.helpers.typing import ConfigType
@@ -29,6 +30,7 @@ from .coordinator import (
     EVENT_TRACK_CHANGED,
     EVENT_VOLUME_CHANGED,
 )
+from .stereo_player import pair_identifiers
 
 # trigger_type (в UI/translations) → event_type в HA bus.
 TRIGGER_TYPE_TO_EVENT = {
@@ -50,7 +52,7 @@ def _sber_device_id(hass: HomeAssistant, ha_device_id: str) -> str | None:
     строится по нему, а не по HA-registry id.
     """
     device = dr.async_get(hass).async_get(ha_device_id)
-    if device is None:
+    if device is None or pair_identifiers(device):
         return None
     for domain, ident in device.identifiers:
         if domain == DOMAIN:
@@ -62,6 +64,8 @@ async def async_get_triggers(
     hass: HomeAssistant, device_id: str
 ) -> list[dict[str, str]]:
     """Список device-триггеров для устройства колонки."""
+    if pair_identifiers(dr.async_get(hass).async_get(device_id)):
+        return []
     return [
         {
             CONF_PLATFORM: "device",
@@ -81,12 +85,10 @@ async def async_attach_trigger(
 ) -> CALLBACK_TYPE:
     """Привязать device-триггер к соответствующему событию, фильтруя по колонке."""
     event_type = TRIGGER_TYPE_TO_EVENT[config[CONF_TYPE]]
-    event_data = {}
     sber_id = _sber_device_id(hass, config[CONF_DEVICE_ID])
-    if sber_id is not None:
-        # Фильтруем по конкретной колонке — иначе триггер срабатывал бы на
-        # события всех настроенных устройств.
-        event_data["device_id"] = sber_id
+    if not sber_id:
+        raise InvalidDeviceAutomationConfig("Для события выберите физическую колонку.")
+    event_data = {"device_id": sber_id}
     event_config = event_trigger.TRIGGER_SCHEMA(
         {
             event_trigger.CONF_PLATFORM: "event",

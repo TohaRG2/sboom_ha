@@ -85,7 +85,7 @@ class SboomToast extends LitElement {
         box-shadow:
           0 12px 32px rgba(0, 0, 0, 0.45),
           0 2px 8px rgba(0, 0, 0, 0.3);
-        pointer-events: auto;
+        pointer-events: none;
         opacity: 0;
         transform: translateY(12px) scale(0.98);
         transition:

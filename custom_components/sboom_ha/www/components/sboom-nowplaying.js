@@ -46,6 +46,13 @@ class SboomNowPlaying extends LitElement {
     return Number.isFinite(d) && d > 0 ? d : 0;
   }
 
+  get _canSeek() {
+    if (!this._duration) return false;
+    if (!this.state?.pair_id) return true;
+    const id = this.state.stereo?.control_track_id;
+    return !!id && id === String(this._track?.track_id);
+  }
+
   // Позиция: при drag — «под пальцем»; иначе база + прошедшее (пока играет).
   get _shownPos() {
     if (this._dragging) return this._dragValue;
@@ -160,9 +167,10 @@ class SboomNowPlaying extends LitElement {
   }
 
   _onPointerDown(e) {
-    if (!this._duration) return;
+    if (!this._canSeek) return;
     e.preventDefault();
     const el = e.currentTarget;
+    this._dragTrack = this._track?.track_id;
     this._dragging = true;
     this._dragValue = this._valueFromEvent(e, el);
     el.setPointerCapture?.(e.pointerId);
@@ -177,18 +185,19 @@ class SboomNowPlaying extends LitElement {
     if (!this._dragging) return;
     const value = this._valueFromEvent(e, e.currentTarget);
     this._dragging = false;
-    this._seekTo(value);
+    if (this._dragTrack === this._track?.track_id && e.type !== "pointercancel") this._seekTo(value);
   }
 
   // Оптимистичный якорь после перемотки: база = значение, часы — сейчас.
   _seekTo(value) {
+    if (!this._canSeek) return;
     this._basePos = value;
     this._baseWall = Date.now();
     this._emitSeek(value);
   }
 
   _onKeyScrub(e) {
-    if (!this._duration) return;
+    if (!this._canSeek) return;
     const step = e.shiftKey ? 30 : 5;
     let value = null;
     if (e.key === "ArrowRight")
@@ -310,7 +319,8 @@ class SboomNowPlaying extends LitElement {
         box-shadow: 0 1px 6px rgba(0, 0, 0, 0.5);
         transition: transform 0.15s ease;
       }
-      .track:hover .knob,
+      .track[aria-disabled="true"] { cursor: default; }
+      .track[aria-disabled="false"]:hover .knob,
       .track.dragging .knob,
       .track:focus-visible .knob {
         transform: translate(-50%, -50%) scale(1);
@@ -385,13 +395,13 @@ class SboomNowPlaying extends LitElement {
           <div
             class="track ${this._dragging ? "dragging" : ""}"
             role="slider"
-            tabindex=${dur ? "0" : "-1"}
+            tabindex=${this._canSeek ? "0" : "-1"}
             aria-label="Позиция воспроизведения"
             aria-valuemin="0"
             aria-valuemax=${dur}
             aria-valuenow=${Math.round(pos)}
             aria-valuetext=${`${this._fmt(pos)} из ${this._fmt(dur)}`}
-            aria-disabled=${dur ? "false" : "true"}
+            aria-disabled=${this._canSeek ? "false" : "true"}
             @pointerdown=${this._onPointerDown}
             @pointermove=${this._onPointerMove}
             @pointerup=${this._onPointerUp}

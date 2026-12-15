@@ -17,7 +17,7 @@
  */
 
 import { LitElement, css, html } from "../lit-base.js";
-import { tokens } from "./sboom-tokens.css.js";
+import { tokens, choiceStyles, disclosureStyles } from "./sboom-tokens.css.js";
 
 // Общий identifier поженённого устройства (см. sberhome/const.py
 // SPEAKER_MERGE_DOMAIN и sboom_ha/_entity_base.py).
@@ -30,6 +30,7 @@ class SboomEqualizer extends LitElement {
     return {
       hass: { type: Object },
       serial: { type: String },
+      pairId: { type: String },
       _expanded: { state: true },
     };
   }
@@ -48,14 +49,15 @@ class SboomEqualizer extends LitElement {
   // собираем ВСЕ устройства с этим serial, а сущности sberhome ищем по всем.
   get _haDeviceIds() {
     const devices = this.hass?.devices;
-    if (!devices || !this.serial) return [];
+    if (!devices || !(this.pairId || this.serial)) return [];
     const ids = [];
     for (const id in devices) {
       const idents = devices[id].identifiers || [];
       if (
         idents.some(
-          (p) =>
-            (p[0] === MERGE_DOMAIN || p[0] === SBERHOME) && p[1] === this.serial
+          ([domain, id]) => this.pairId
+            ? domain === "sber_stereo_pair" && id === this.pairId
+            : (domain === MERGE_DOMAIN || domain === SBERHOME) && id === this.serial
         )
       ) {
         ids.push(id);
@@ -82,7 +84,7 @@ class SboomEqualizer extends LitElement {
     const res = { enabled: null, preset: null, bands: [], toggles: [] };
     for (const eid of this._sberhomeEntities) {
       const st = this.hass.states[eid];
-      if (!st) continue;
+      if (!st || st.state === "unavailable") continue;
       const a = st.attributes || {};
       const domain = eid.split(".")[0];
       if (a.eq_group) {
@@ -101,7 +103,6 @@ class SboomEqualizer extends LitElement {
         const opts = a.options || [];
         const usable =
           reg?.entity_category !== "diagnostic" &&
-          st.state !== "unavailable" &&
           (domain === "switch" || opts.length > 0);
         if (usable) res.toggles.push({ eid, domain });
       }
@@ -149,10 +150,15 @@ class SboomEqualizer extends LitElement {
     const eq = this._eq;
     return html`
       <section class="eq">
-        <header @click=${() => (this._expanded = !this._expanded)}>
-          <span class="title"><span class="ic">🎚️</span> Звук колонки</span>
-          <span class="chev ${this._expanded ? "open" : ""}">▾</span>
-        </header>
+        <button class="disclosure" aria-expanded=${String(this._expanded)}
+          @click=${() => (this._expanded = !this._expanded)}>
+          <svg viewBox="0 0 24 24" aria-hidden="true">
+            <path d="M5 3v4m0 4v10M12 3v10m0 4v4M19 3v4m0 4v10"/>
+            <circle cx="5" cy="9" r="2"/><circle cx="12" cy="15" r="2"/><circle cx="19" cy="9" r="2"/>
+          </svg>
+          ${this.pairId ? "Звук стереопары" : "Звук колонки"}
+          <svg class="chevron" viewBox="0 0 24 24" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>
+        </button>
         ${this._expanded
           ? html`
               ${this._renderEqualizer(eq)}
@@ -176,6 +182,7 @@ class SboomEqualizer extends LitElement {
                 <button
                   class="sw ${enabledOn ? "on" : ""}"
                   role="switch"
+                  aria-label="Эквалайзер"
                   aria-checked=${enabledOn}
                   @click=${() => this._toggleSwitch(eq.enabled)}
                 >
@@ -203,7 +210,7 @@ class SboomEqualizer extends LitElement {
         ${options.map(
           (opt) => html`
             <button
-              class="chip ${opt === current ? "active" : ""}"
+              aria-pressed=${String(opt === current)}
               @click=${() => this._selectOption(eid, opt)}
             >
               ${opt}
@@ -256,6 +263,7 @@ class SboomEqualizer extends LitElement {
                 <button
                   class="sw ${on ? "on" : ""}"
                   role="switch"
+                  aria-label=${name}
                   aria-checked=${on}
                   @click=${() => this._toggleSwitch(t.eid)}
                 >
@@ -269,7 +277,7 @@ class SboomEqualizer extends LitElement {
             <div class="row">
               <span class="label">${name}</span>
               <select
-                class="sel"
+                class="sel" aria-label=${name}
                 @change=${(e) => this._selectOption(t.eid, e.target.value)}
               >
                 ${options.map(
@@ -289,7 +297,7 @@ class SboomEqualizer extends LitElement {
 
   static get styles() {
     return [
-      tokens,
+      tokens, choiceStyles, disclosureStyles,
       css`
         :host {
           display: block;
@@ -300,36 +308,6 @@ class SboomEqualizer extends LitElement {
         .eq {
           background: none;
           border: none;
-          overflow: hidden;
-        }
-        header {
-          display: flex;
-          align-items: center;
-          justify-content: space-between;
-          padding: 10px 4px;
-          cursor: pointer;
-          user-select: none;
-        }
-        .title {
-          display: inline-flex;
-          align-items: center;
-          gap: 8px;
-          font-weight: 600;
-          font-size: 13px;
-          letter-spacing: 0.4px;
-          text-transform: uppercase;
-          color: var(--sb-ink-dim);
-        }
-        .ic {
-          font-size: 15px;
-        }
-        .chev {
-          color: var(--sb-ink-faint);
-          font-size: 12px;
-          transition: transform 0.2s ease;
-        }
-        .chev.open {
-          transform: rotate(180deg);
         }
         .block {
           padding: 4px 4px 14px;
@@ -357,26 +335,6 @@ class SboomEqualizer extends LitElement {
           flex-wrap: wrap;
           gap: 8px;
           margin: 10px 0 4px;
-        }
-        .chip {
-          border: 1px solid var(--sb-line);
-          background: transparent;
-          color: var(--sb-ink-dim);
-          border-radius: 999px;
-          padding: 6px 14px;
-          font-size: 12px;
-          font-family: inherit;
-          cursor: pointer;
-          transition: all 0.15s ease;
-        }
-        .chip:hover {
-          color: var(--sb-ink);
-          border-color: var(--sb-ink-faint);
-        }
-        .chip.active {
-          background: var(--sb-accent);
-          border-color: var(--sb-accent);
-          color: #fff;
         }
         /* полосы — вертикальные слайдеры */
         .bands {
@@ -451,9 +409,11 @@ class SboomEqualizer extends LitElement {
           color: var(--sb-ink);
           border: 1px solid var(--sb-line);
           border-radius: var(--sb-radius-sm);
+          min-width: 0;
+          min-height: var(--sb-button-height);
+          max-width: 60%;
           padding: 6px 10px;
-          font-family: inherit;
-          font-size: 13px;
+          font: var(--sb-control-font);
           cursor: pointer;
         }
       `,

@@ -29,11 +29,9 @@ class SboomButton(ButtonEntityDescription):
 
 
 async def _play_pause(c) -> None:
-    """Toggle: если играет → пауза, иначе play."""
-    if c.track and c.track.playing:
-        await c.client.media_pause()
-    else:
-        await c.client.media_play()
+    """Toggle через общий командный слой и защиту запуска стереопары."""
+    action = "pause" if c.track and c.track.playing else "play"
+    await c.async_execute(action)
 
 
 BUTTONS: tuple[SboomButton, ...] = (

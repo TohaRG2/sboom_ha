@@ -944,6 +944,10 @@ def install_stubs() -> None:
         DeviceInfo=DeviceInfo,
         DeviceEntry=DeviceEntry,
         async_get=_async_get_device_registry,
+        async_entries_for_config_entry=lambda registry, entry_id: [
+            device for device in registry._devices.values()
+            if entry_id in device.config_entries
+        ],
     )
     _make_module(
         "homeassistant.helpers.aiohttp_client",

@@ -14,6 +14,7 @@ from homeassistant.exceptions import (
     UnknownUser,
 )
 from homeassistant.helpers import device_registry as dr
+from sboom_ha import coordinator as coordinator_module
 from sboom_ha import services as sboom_services
 from sboom_ha.const import DOMAIN
 from sboom_ha.services import (
@@ -34,8 +35,8 @@ async def test_play_music_records_one_launch_for_multiple_targets(monkeypatch, u
     from sboom_ha.play_history import async_get_play_history
 
     coord = build_coordinator(track=make_track(), state=make_state())
-    monkeypatch.setattr(services, "_coords_from_call", lambda hass, call: [coord, coord])
-    monkeypatch.setattr(services, "play_deeplink", AsyncMock(return_value=True))
+    monkeypatch.setattr(services, "_coords_from_call", lambda hass, call, **kw: [coord, coord])
+    monkeypatch.setattr(coordinator_module, "send_play_deeplink", AsyncMock(return_value=True))
     call = ServiceCall(data={"url": "staros://music?tid=55&pt=track"})
     if user_id:
         call.context = SimpleNamespace(user_id=user_id)
@@ -59,7 +60,7 @@ async def test_failed_play_music_does_not_enter_history(monkeypatch, result):
         play = AsyncMock(side_effect=result)
     else:
         play = AsyncMock(return_value=result)
-    monkeypatch.setattr(services, "play_deeplink", play)
+    monkeypatch.setattr(coordinator_module, "send_play_deeplink", play)
     call = ServiceCall(data={"url": "staros://music?tid=55&pt=track"})
     with pytest.raises(HomeAssistantError):
         await services._handle_play_music(coord.hass, call)
@@ -73,8 +74,9 @@ async def test_play_music_preserves_accepted_launch_before_later_target_failure(
     from sboom_ha.play_history import async_get_play_history
 
     coord = build_coordinator(track=make_track(), state=make_state())
-    monkeypatch.setattr(services, "_coords_from_call", lambda hass, call: [coord, coord])
-    monkeypatch.setattr(services, "play_deeplink", AsyncMock(side_effect=[True, False]))
+    other = build_coordinator(hass=coord.hass, entry=make_entry(entry_id="other", device_id="other"))
+    monkeypatch.setattr(services, "_coords_from_call", lambda hass, call, **kw: [coord, other])
+    monkeypatch.setattr(coordinator_module, "send_play_deeplink", AsyncMock(side_effect=[True, False]))
     call = ServiceCall(data={"url": "staros://music?tid=55&pt=track"})
     with pytest.raises(HomeAssistantError):
         await services._handle_play_music(coord.hass, call)
@@ -90,7 +92,7 @@ async def test_play_music_remains_successful_when_history_save_fails(monkeypatch
     coord = build_coordinator(track=make_track(), state=make_state())
     history = await async_get_play_history(coord.hass)
     monkeypatch.setattr(history._store, "async_save", AsyncMock(side_effect=OSError("disk full")))
-    monkeypatch.setattr(services, "play_deeplink", AsyncMock(return_value=True))
+    monkeypatch.setattr(coordinator_module, "send_play_deeplink", AsyncMock(return_value=True))
     call = ServiceCall(data={"url": "staros://music?tid=55&pt=track"})
     assert await services._handle_play_music(coord.hass, call) is None
     assert await history.async_list("system") == []
@@ -187,7 +189,7 @@ async def test_play_music_wraps_speaker_errors(monkeypatch):
     async def boom(client, deeplink):
         raise TimeoutError("no answer")
 
-    monkeypatch.setattr(services, "play_deeplink", boom)
+    monkeypatch.setattr(coordinator_module, "send_play_deeplink", boom)
     call = ServiceCall(data={"url": "https://zvuk.com/track/55"})
     with pytest.raises(HomeAssistantError):
         await services._handle_play_music(coord.hass, call)

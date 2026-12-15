@@ -271,4 +271,5 @@ def test_media_player_no_attributes_without_track():
     from tests._fakes import build_coordinator, make_state
     coord = build_coordinator(track=None, state=make_state())
     mp = SboomMediaPlayer(coord, coord.entry)
-    assert mp.extra_state_attributes is None
+    assert mp.extra_state_attributes["stereo_pair_status"] == "unpaired"
+    assert mp.extra_state_attributes["stereo_playback_blocked"] is False
